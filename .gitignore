@@ -17,6 +17,7 @@
 !.pre-commit/.sqlfluff
 
 # github
+!.github/CODEOWNERS
 !.github/readme.md
 !.github/workflows/
 !.github/workflows/*.yml
