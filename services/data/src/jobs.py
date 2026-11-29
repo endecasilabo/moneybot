@@ -1,161 +1,301 @@
-from decimal import Decimal
 from pathlib import Path
 from typing import Any
 import sys
 import os
 
-from alpaca.trading.enums import QueryOrderStatus
-from alpaca.trading.requests import GetOrdersRequest
-from alpaca.trading.client import TradingClient
 from google.cloud.bigquery import Client
 import yaml
 
 from src.bars import Bars
-from src.db import (
-    connect,
-    finish_run,
-    insert_account_snapshot,
-    insert_position_snapshot,
-    require_env,
-    start_run,
-)
+from src.db import DB
 
-LIVE_TRADING_URL = "https://api.alpaca.markets"
+
+class Spec:
+    """One job from config.yml, with its symbols filled in by the run that uses it."""
+
+    _FIELDS = ("timeframe", "schema", "run", "bars")
+
+    def __init__(
+        self,
+        name: str,
+        timeframe: str,
+        feed: str,
+        mode: str,
+        symbols: list[str],
+        schema: str,
+        run: str,
+        bars: str,
+    ) -> None:
+        self.name = name
+        self.timeframe = timeframe
+        self.feed = feed
+        self.mode = mode
+        self.symbols = symbols
+        self.schema = schema
+        self.run = run
+        self.bars = bars
+
+    def with_symbols(self, symbols: list[str]) -> "Spec":
+        """Copy of this spec for a given symbol list. A job template is shared by many runs."""
+        return Spec(
+            self.name,
+            self.timeframe,
+            self.feed,
+            self.mode,
+            symbols,
+            self.schema,
+            self.run,
+            self.bars,
+        )
+
+    def guard(self) -> None:
+        """Stop the process unless the mode is live and the API URL is not a paper URL."""
+        if self.mode != "live":
+            raise SystemExit("mode must be live")
+        base = os.environ.get("APCA_API_BASE_URL", Config.LIVE_TRADING_URL)
+        if "paper" in base.lower():
+            raise SystemExit("paper URL refused")
+
+
+class Call:
+    """One job to execute in a run. It only wraps a Spec."""
+
+    def __init__(self, spec: Spec) -> None:
+        self.spec = spec
 
 
 class Config:
-    def __init__(self, mode: str, symbol: str, feed: str) -> None:
-        self.mode = mode
-        self.symbol = symbol
-        self.feed = feed
+    """config.yml, parsed and checked.
+
+    Values under env are env var NAMES (env.<NAME>), never secrets. Any bad section
+    stops the process with a message that names the section.
+    """
+
+    LIVE_TRADING_URL = "https://api.alpaca.markets"
+    _ENV_ROLES = ("project", "dataset", "location", "alpaca_key", "alpaca_secret")
+    _FIXED = {"feed": "sip", "mode": "live"}
+
+    def __init__(
+        self, env: dict[str, str], fixed: dict[str, str], runs: dict[str, list[Call]]
+    ) -> None:
+        self.env = env
+        self.fixed = fixed
+        self.runs = runs
+
+    @classmethod
+    def load(cls) -> "Config":
+        """Read the file at BOT_CONFIG and check env, schemas, symbols, jobs, and runs."""
+        path = cls.path()
+        raw = yaml.safe_load(path.read_text())
+        if not isinstance(raw, dict):
+            raise SystemExit(f"config must be a mapping: {path}")
+        block = cls._strings(raw.get("env"), "env", cls._ENV_ROLES + tuple(cls._FIXED))
+        env = {role: cls._env_name(block[role]) for role in cls._ENV_ROLES}
+        fixed = {key: block[key] for key in cls._FIXED}
+        for key, expected in cls._FIXED.items():
+            if fixed[key] != expected:
+                raise SystemExit(f"env.{key} must be {expected}")
+        schemas = raw.get("schemas")
+        if not isinstance(schemas, dict) or not schemas:
+            raise SystemExit("schemas must be a mapping")
+        groups = cls._groups(raw.get("symbols"))
+        jobs = raw.get("jobs")
+        if not isinstance(jobs, dict) or not jobs:
+            raise SystemExit("jobs must be a mapping")
+        specs = {
+            name: cls._spec(path, name, body, schemas, fixed)
+            for name, body in jobs.items()
+        }
+        runs = cls._runs(raw.get("runs"), specs, groups)
+        return cls(env, fixed, runs)
+
+    def calls(self, name: str) -> list[Call]:
+        """Jobs of one run, in order. Stops the process when the run name is unknown."""
+        found = self.runs.get(name)
+        if found is None:
+            raise SystemExit(f"unknown run {name}")
+        return found
+
+    @staticmethod
+    def path() -> Path:
+        """BOT_CONFIG in the container. The repo path for a local run."""
+        return Path(os.environ.get("BOT_CONFIG", "services/data/config.yml"))
+
+    @staticmethod
+    def _strings(section: Any, name: str, keys: tuple[str, ...]) -> dict[str, str]:
+        if not isinstance(section, dict):
+            raise SystemExit(f"{name} must be a mapping")
+        values: dict[str, str] = {}
+        for key in keys:
+            value = section.get(key)
+            if not isinstance(value, str) or not value.strip():
+                raise SystemExit(f"{name}.{key} must be a string")
+            values[key] = value.strip()
+        return values
+
+    @staticmethod
+    def _env_name(value: str) -> str:
+        prefix = "env."
+        if not value.startswith(prefix) or value == prefix:
+            raise SystemExit(f"env var reference must be env.<NAME>: {value}")
+        return value[len(prefix) :]
+
+    @staticmethod
+    def _groups(section: Any) -> dict[str, list[str]]:
+        """Named symbol lists. Accepts {name: [..]} or [{name: [..]}]. Tickers are upper-cased."""
+        items: list[tuple[Any, Any]] = []
+        if isinstance(section, dict):
+            items = list(section.items())
+        elif isinstance(section, list):
+            for item in section:
+                if not isinstance(item, dict) or len(item) != 1:
+                    raise SystemExit("each symbols entry must be one named list")
+                items.extend(item.items())
+        else:
+            raise SystemExit("symbols must be a mapping or a list of named lists")
+        groups: dict[str, list[str]] = {}
+        for name, symbols in items:
+            if not isinstance(name, str) or not name.strip():
+                raise SystemExit("symbol group name must be a string")
+            if not isinstance(symbols, list) or not symbols:
+                raise SystemExit(f"symbols.{name} must be a list")
+            cleaned: list[str] = []
+            for symbol in symbols:
+                if not isinstance(symbol, str) or not symbol.strip():
+                    raise SystemExit(f"symbols.{name} must be strings")
+                cleaned.append(symbol.strip().upper())
+            groups[name.strip()] = cleaned
+        if not groups:
+            raise SystemExit("symbols must name at least one group")
+        return groups
+
+    @staticmethod
+    def _resolve(groups: dict[str, list[str]], refs: Any, where: str) -> list[str]:
+        """Turn symbols.<name> references into one flat ticker list. where names the config path."""
+        if not isinstance(refs, list) or not refs:
+            raise SystemExit(f"{where}.symbols must be a list")
+        found: list[str] = []
+        prefix = "symbols."
+        for ref in refs:
+            if not isinstance(ref, str) or not ref.startswith(prefix) or ref == prefix:
+                raise SystemExit(f"{where}.symbols entries must be symbols.<name>")
+            name = ref[len(prefix) :]
+            symbols = groups.get(name)
+            if symbols is None:
+                raise SystemExit(f"missing symbol group {name}")
+            found.extend(symbols)
+        return found
+
+    @classmethod
+    def _runs(
+        cls, section: Any, specs: dict[str, Spec], groups: dict[str, list[str]]
+    ) -> dict[str, list[Call]]:
+        """Build each run's job list. Every job name must exist under jobs."""
+        if not isinstance(section, dict) or not section:
+            raise SystemExit("runs must be a mapping")
+        runs: dict[str, list[Call]] = {}
+        for name, body in section.items():
+            jobs = body.get("jobs") if isinstance(body, dict) else None
+            if not isinstance(name, str) or not name.strip():
+                raise SystemExit("run name must be a string")
+            if not isinstance(jobs, dict) or not jobs:
+                raise SystemExit(f"{name}.jobs must be a mapping")
+            calls: list[Call] = []
+            for job_name, job_body in jobs.items():
+                spec = specs.get(job_name)
+                if spec is None:
+                    raise SystemExit(f"{name} uses unknown job {job_name}")
+                refs = job_body.get("symbols") if isinstance(job_body, dict) else None
+                symbols = cls._resolve(groups, refs, f"{name}.{job_name}")
+                calls.append(Call(spec.with_symbols(symbols)))
+            runs[name.strip()] = calls
+        return runs
+
+    @classmethod
+    def _spec(
+        cls,
+        config: Path,
+        name: str,
+        body: Any,
+        schemas: dict[str, Any],
+        fixed: dict[str, str],
+    ) -> Spec:
+        """Build a Spec from one job entry. A relative schema path is read from the config file's folder."""
+        if not isinstance(name, str) or not name.strip():
+            raise SystemExit("job name must be a string")
+        if not isinstance(body, dict):
+            raise SystemExit(f"{name} must be a mapping")
+        fields = cls._strings(body, name, Spec._FIELDS)
+        ref = fields["schema"]
+        prefix = "schemas."
+        if not ref.startswith(prefix) or ref == prefix:
+            raise SystemExit(f"{name}.schema must be schemas.<name>")
+        key = ref[len(prefix) :]
+        location = schemas.get(key)
+        if not isinstance(location, str) or not location.strip():
+            raise SystemExit(f"missing schema {key}")
+        schema = Path(location.strip())
+        if not schema.is_absolute():
+            schema = config.parent / schema
+        fields["schema"] = str(schema)
+        return Spec(
+            name.strip(),
+            feed=fixed["feed"],
+            mode=fixed["mode"],
+            symbols=[],
+            **fields,
+        )
+
+    def require(self) -> None:
+        """Stop before any work if an env var named in the config is missing."""
+        for env_name in self.env.values():
+            DB.require_env(env_name)
 
 
-def guarded(job: str, fn: Any) -> None:
-    cfg = load_config()
-    guard_live(cfg)
-    with connect() as client:
-        run_id = start_run(client, job)
-        try:
-            status, detail = fn(client, run_id, cfg)
-        except Exception as exc:
-            finish_run(client, run_id, "error", str(exc))
-            print(f"{job} status=error detail={exc}", file=sys.stderr)
-            raise SystemExit(1) from exc
-        finish_run(client, run_id, status, detail)
-        print(f"{job} status={status} detail={detail or ''}")
+class Job:
+    """Entry point for one run name. The image entrypoint calls Job.run."""
+
+    @staticmethod
+    def run(name: str) -> None:
+        """Run every job of the named run, in order. The first failure stops the process."""
+        cfg = Config.load()
+        calls = cfg.calls(name)
+        cfg.require()
+        for call in calls:
+            spec = call.spec
+            spec.guard()
+            Job._one(cfg, name, spec)
+
+    @staticmethod
+    def _one(cfg: Config, name: str, spec: Spec) -> None:
+        """Run one job inside a run row: status ok on success, status error and exit 1 on failure."""
+        with DB.connect(cfg.env) as client:
+            run_id = DB.start_run(client, spec.name, spec.run)
+            try:
+                detail = BarsJob.run(client, run_id, cfg, spec)
+            except Exception as exc:
+                DB.finish_run(client, run_id, "error", str(exc), spec.run)
+                print(f"{name} {spec.name} status=error detail={exc}", file=sys.stderr)
+                raise SystemExit(1) from exc
+            DB.finish_run(client, run_id, "ok", detail, spec.run)
+            print(f"{name} {spec.name} status=ok detail={detail}")
 
 
-def take_snapshot(client: Client, run_id: str, cfg: Config) -> tuple[str, str]:
-    del cfg
-    trading = alpaca_trading()
-    account = trading.get_account()
-    orders = trading.get_orders(filter=GetOrdersRequest(status=QueryOrderStatus.OPEN, limit=100))
-    insert_account_snapshot(
-        client,
-        run_id,
-        decimal_or_none(account.equity),
-        decimal_or_none(account.cash),
-        decimal_or_none(account.buying_power),
-        decimal_or_none(account.portfolio_value),
-        [order_payload(order) for order in orders],
-    )
-    positions = trading.get_all_positions()
-    # list() forces the lazy map to insert. map alone stores nothing.
-    list(
-        map(
-            lambda position: insert_position_snapshot(
-                client,
-                run_id,
-                str(position.symbol),
-                Decimal(str(position.qty)),
-                decimal_or_none(position.avg_entry_price),
-                decimal_or_none(position.market_value),
-                decimal_or_none(position.unrealized_pl),
-                decimal_or_none(position.current_price),
-            ),
-            positions,
-        ),
-    )
-    return "ok", f"positions={len(positions)}"
+class BarsJob:
+    """The hourly bar job: collects bars for every symbol of the spec."""
 
-
-def store_bars(client: Client, run_id: str, cfg: Config) -> tuple[str, str]:
-    count = Bars(
-        cfg.symbol,
-        cfg.feed,
-        "base_bar",
-        "1Hour",
-        "dbt/models/base/base_bar.yml",
-    ).collect(
-        client,
-        run_id,
-    )
-    return "ok", f"bars={count}"
-
-
-def load_config() -> Config:
-    path = config_path()
-    raw = yaml.safe_load(path.read_text())
-    if not isinstance(raw, dict):
-        raise SystemExit(f"config must be a mapping: {path}")
-    mode = _text(raw, "mode")
-    symbol = _text(raw, "symbol").upper()
-    feed = _text(raw, "feed")
-    if mode != "live":
-        raise SystemExit("mode must be live")
-    if not symbol:
-        raise SystemExit("symbol is empty")
-    if feed != "sip":
-        raise SystemExit("feed must be sip")
-    return Config(mode, symbol, feed)
-
-
-def guard_live(cfg: Config) -> None:
-    if cfg.mode != "live":
-        raise SystemExit("mode must be live")
-    base = os.environ.get("APCA_API_BASE_URL", LIVE_TRADING_URL)
-    if "paper" in base.lower():
-        raise SystemExit("paper URL refused")
-
-
-def alpaca_trading() -> TradingClient:
-    key = require_env("ALPACA_KEY")
-    secret = require_env("ALPACA_SECRET")
-    # alpaca-py defaults paper=True. Both flags are required so a missed kwarg cannot point at paper.
-    return TradingClient(key, secret, paper=False, url_override=LIVE_TRADING_URL)
-
-
-def order_payload(order: Any) -> dict[str, str | None]:
-    qty = None if order.qty is None else str(order.qty)
-    return {
-        "id": str(order.id),
-        "client_order_id": None if order.client_order_id is None else str(order.client_order_id),
-        "symbol": str(order.symbol),
-        "side": enum_value(order.side),
-        "qty": qty,
-        "type": enum_value(order.type),
-        "time_in_force": enum_value(order.time_in_force),
-        "status": enum_value(order.status),
-    }
-
-
-def enum_value(value: object) -> str:
-    raw = getattr(value, "value", value)
-    return str(raw)
-
-
-def decimal_or_none(value: object) -> Decimal | None:
-    if value is None:
-        return None
-    return Decimal(str(value))
-
-
-def config_path() -> Path:
-    return Path(os.environ.get("BOT_CONFIG", "config/bot.yml"))
-
-
-def _text(raw: dict[str, Any], key: str) -> str:
-    value = raw.get(key)
-    if not isinstance(value, str):
-        raise SystemExit(f"{key} must be a string")
-    return value.strip()
+    @staticmethod
+    def run(client: Client, run_id: str, cfg: Config, spec: Spec) -> str:
+        """Collect each symbol and return 'bars=<total rows>'. Alpaca keys come from the env."""
+        key = DB.require_env(cfg.env["alpaca_key"])
+        secret = DB.require_env(cfg.env["alpaca_secret"])
+        count = 0
+        for symbol in spec.symbols:
+            count += Bars(
+                symbol,
+                spec.feed,
+                spec.bars,
+                spec.timeframe,
+                spec.schema,
+            ).collect(client, run_id, key, secret)
+        return f"bars={count}"

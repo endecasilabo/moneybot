@@ -1,0 +1,34 @@
+# Runs tests, then infra, then the image build when a pull request merges into main.
+# Direct pushes to main are rejected by the protect-main ruleset, so this push is a merge.
+name: Deploy
+
+on:
+  push:
+    branches:
+      - main
+
+jobs:
+  test:
+    name: Test
+    permissions:
+      contents: read
+    uses: ./.github/workflows/02_test.yml
+    secrets: inherit
+
+  infra:
+    name: Infra
+    needs: test
+    permissions:
+      contents: read
+    uses: ./.github/workflows/03_infra.yml
+    with:
+      action: infra
+    secrets: inherit
+
+  build:
+    name: Build
+    needs: infra
+    permissions:
+      contents: read
+    uses: ./.github/workflows/04_build.yml
+    secrets: inherit

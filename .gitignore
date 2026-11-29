@@ -4,12 +4,13 @@
 !.gitignore
 !readme.md
 !makefile
+!environment.yml
 
 # root directories
 !.pre-commit/
 !.github/
 !services/
-!infra/
+!infraestructure/
 
 # pre-commit
 !.pre-commit/config.yaml
@@ -17,6 +18,7 @@
 !.pre-commit/.sqlfluff
 
 # github
+!.github/CODEOWNERS
 !.github/readme.md
 !.github/workflows/
 !.github/workflows/*.yml
@@ -28,6 +30,7 @@
 !services/**/.dockerignore
 !services/**/entrypoint.py
 !services/**/requirements.txt
+!services/**/config.yml
 !services/**/src/
 !services/**/src/*.py
 !services/**/src/**/*.py
@@ -39,8 +42,10 @@
 !services/**/dbt/models/
 !services/**/dbt/models/**/*.sql
 !services/**/dbt/models/**/*.yml
+!services/**/dbt/macros/
+!services/**/dbt/macros/*.sql
 
-# infra
-!infra/*.tf
-!infra/readme.md
+# infraestructure
+!infraestructure/*.tf
+!infraestructure/readme.md
 

@@ -1,0 +1,8 @@
+prod:
+  GCP_SA_KEY: ${{ secrets.GCP_SA_KEY }}
+  GCP_PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
+  GCP_PROJECT: ${{ secrets.GCP_PROJECT_ID }}
+  ALPACA_KEY: ${{ secrets.ALPACA_KEY }}
+  ALPACA_SECRET: ${{ secrets.ALPACA_SECRET }}
+  BQ_DATASET: external
+  BQ_LOCATION: US

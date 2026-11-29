@@ -28,7 +28,8 @@ jobs:
 
       # Tags are content hashes. A changed input is a new tag, so an existing tag is not rebuilt.
       # bedrock_sha is only the dependency inputs. image_sha is every file the allowlist lets in.
-      # The context is the repo root, so both hashes read paths from there.
+      # A new image is built only when that hash is new, and then it gets GIT_SHA from that commit.
+      # The context is services/<service>, so the hashes read paths from the service directory.
       - name: Hash service inputs
         id: hash
         env:
@@ -37,8 +38,8 @@ jobs:
           set -euo pipefail
           dir="services/${SERVICE}"
           # Assign first. echo "$(...)" would hide a failing sha256sum.
-          bedrock_sha="$(sha256sum "$dir/Dockerfile" "$dir/requirements.txt" "$dir/Dockerfile.dockerignore" | sha256sum | cut -d' ' -f1)"
-          image_sha="$(find "$dir" config dbt/models/base -type f -exec sha256sum {} + | LC_ALL=C sort | sha256sum | cut -d' ' -f1)"
+          bedrock_sha="$(sha256sum "$dir/Dockerfile" "$dir/requirements.txt" "$dir/.dockerignore" | sha256sum | cut -d' ' -f1)"
+          image_sha="$(find "$dir" -type f -exec sha256sum {} + | LC_ALL=C sort | sha256sum | cut -d' ' -f1)"
           echo "bedrock_sha=${bedrock_sha}" >> "$GITHUB_OUTPUT"
           echo "image_sha=${image_sha}" >> "$GITHUB_OUTPUT"
 
@@ -58,9 +59,10 @@ jobs:
           test -n "$PROJECT_ID"
           test -n "$BEDROCK_SHA"
           test -n "$IMAGE_SHA"
-          # Repository name is google_artifact_registry_repository.bot in infra/main.tf.
+          # Repository name is google_artifact_registry_repository.bot in infraestructure/main.tf.
           registry="${REGION}-docker.pkg.dev/${PROJECT_ID}/moneybot"
-          dockerfile="services/${SERVICE}/Dockerfile"
+          dir="services/${SERVICE}"
+          dockerfile="${dir}/Dockerfile"
           bedrock_uri="${registry}/${SERVICE}-bedrock:${BEDROCK_SHA}"
           image_uri="${registry}/${SERVICE}:${IMAGE_SHA}"
           latest_uri="${registry}/${SERVICE}:latest"
@@ -70,7 +72,7 @@ jobs:
             echo "bedrock exists ${bedrock_uri}"
           else
             echo "building bedrock ${bedrock_uri}"
-            docker build -f "$dockerfile" --target bedrock --tag "$bedrock_uri" .
+            docker build -f "$dockerfile" --target bedrock --tag "$bedrock_uri" "$dir"
             docker push "$bedrock_uri"
           fi
 
@@ -80,8 +82,9 @@ jobs:
             echo "building image ${image_uri} from ${bedrock_uri}"
             docker build -f "$dockerfile" \
               --build-arg "BEDROCK_IMAGE=${bedrock_uri}" \
+              --build-arg "GIT_SHA=${GITHUB_SHA}" \
               --tag "$image_uri" \
-              .
+              "$dir"
             docker push "$image_uri"
           fi
           gcloud artifacts docker tags add "$image_uri" "$latest_uri" --quiet
