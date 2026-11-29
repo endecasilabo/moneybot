@@ -1,11 +1,12 @@
-# Runs tests, then infra, then the image build when a pull request merges into main.
-# Direct pushes to main are rejected by the protect-main ruleset, so this push is a merge.
+# Runs tests, then infra, then the image build when a GitHub release is published.
+# The run uses the tagged commit, so the release is what gets deployed, not the head of main.
+# It also runs by hand (Actions > Deploy > Run workflow) and deploys every service under services/.
 name: Deploy
 
 on:
-  push:
-    branches:
-      - main
+  release:
+    types: [published]
+  workflow_dispatch:
 
 jobs:
   test:
@@ -25,9 +26,20 @@ jobs:
       action: infra
     secrets: inherit
 
+  # Copies the GitHub Alpaca secrets into Secret Manager. Each run adds a new secret version.
+  secrets:
+    name: Alpaca secrets
+    needs: infra
+    permissions:
+      contents: read
+    uses: ./.github/workflows/03_infra.yml
+    with:
+      action: secrets
+    secrets: inherit
+
   build:
     name: Build
-    needs: infra
+    needs: [infra, secrets]
     permissions:
       contents: read
     uses: ./.github/workflows/04_build.yml

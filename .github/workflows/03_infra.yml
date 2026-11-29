@@ -1,4 +1,4 @@
-# Infrastructure and secret operations. Deploy calls action infra before the image build.
+# Infrastructure and secret operations. Deploy calls action infra, then secrets, before the image build.
 name: Infra
 
 on:
