@@ -1,13 +1,11 @@
 version: 2
 
 models:
-  - name: base_bar
+  - name: ext_bar
     description: >
       One row per bar for a symbol, feed, and timeframe.
       Grain: one row per symbol, feed, timeframe, and bar open time.
-      The collector reads these columns when it writes the BigQuery table.
-    config:
-      tags: ['base']
+      The job reads these columns when it writes the external.ext_bar table.
     columns:
       - name: id
         description: Unique identifier for the bar.

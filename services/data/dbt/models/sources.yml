@@ -1,10 +1,9 @@
 version: 2
 
 sources:
-  - name: collector
-    schema: moneybot
-    description: Tables Terraform creates. dbt must not declare models with these ids.
+  - name: external
+    schema: external
+    description: Raw tables Terraform creates in the external dataset. dbt must not create these tables.
     tables:
-      - name: runs
-      - name: orders
-      - name: base_bar
+      - name: ext_run
+      - name: ext_bar

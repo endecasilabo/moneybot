@@ -1,0 +1,44 @@
+# Config for the data service. Read by src/jobs.py at startup.
+# One process is one run: python entrypoint.py <run>
+# That run executes every job listed under it.
+
+# A value that starts with env. is an env var NAME. env.GCP_PROJECT means os.environ["GCP_PROJECT"].
+# The name after env. must exist in environment.yml under prod.
+# feed and mode are fixed values. They are not env vars. The job refuses anything else.
+env:
+  project: env.GCP_PROJECT          # GCP project id for BigQuery
+  dataset: env.BQ_DATASET           # BigQuery dataset that holds every table below
+  location: env.BQ_LOCATION         # BigQuery location, e.g. US
+  alpaca_key: env.ALPACA_KEY        # Alpaca API key
+  alpaca_secret: env.ALPACA_SECRET  # Alpaca API secret
+  feed: sip                         # Fixed. Not an env var.
+  mode: live                        # Fixed. Not an env var.
+
+# Named schema files. A job refers to one as schemas.<name>.
+# Paths are relative to this file. The file lists the columns of the table.
+schemas:
+  bar: ./dbt/models/external/bar.yml
+
+# Named symbol groups. A run refers to one as symbols.<name>.
+# Each item is one group: the key is the name, the list is the tickers.
+symbols:
+  - base:
+    - SPY
+
+# Job templates. They say how to read bars and which BigQuery tables to write.
+# They do not list symbols. The run does that.
+jobs:
+  hourly_bar:
+    timeframe: 1Hour                  # Bar size requested from Alpaca
+    schema: schemas.bar               # Which schema above describes the bars table
+    run: ext_run                      # external.ext_run. One row per execution, with its status
+    bars: ext_bar                     # external.ext_bar. One row per bar, keyed by symbol and time
+
+# Runs. python entrypoint.py hourly executes each job below, in order.
+# symbols lists groups from the symbols section. The job runs once per ticker in those groups.
+runs:
+  hourly:
+    jobs:
+      hourly_bar:
+        symbols:
+          - symbols.base

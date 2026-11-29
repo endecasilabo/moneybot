@@ -1,13 +1,11 @@
-"""Image entrypoint. Usage: python /app/entrypoint.py snapshot|bars"""
+"""Image entrypoint. Usage: python /app/entrypoint.py <run>"""
 
 import sys
 
-from src.jobs import guarded, store_bars, take_snapshot
-
-JOBS = {"snapshot": take_snapshot, "bars": store_bars}
+from src.jobs import Job
 
 if __name__ == "__main__":
     name = sys.argv[1] if len(sys.argv) == 2 else ""
-    if name not in JOBS:
-        raise SystemExit("usage: entrypoint.py snapshot|bars")
-    guarded(name, JOBS[name])
+    if not name:
+        raise SystemExit("usage: entrypoint.py <run>")
+    Job.run(name)

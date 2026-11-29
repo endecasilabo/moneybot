@@ -9,12 +9,17 @@ from alpaca.data.requests import StockBarsRequest
 from alpaca.data.timeframe import TimeFrame
 from google.cloud.bigquery import Client
 
-from src.db import DB, require_env
+from src.db import DB
 
 
 class Bars:
+    """Pulls SIP bars for one symbol from Alpaca and appends them to one BigQuery table.
+
+    The schema file decides which columns are written. A bar is keyed by symbol, feed,
+    timeframe, and its open time (ts).
+    """
+
     timestamp_column: str = "ts"
-    
 
     def __init__(
         self,
@@ -24,6 +29,7 @@ class Bars:
         timeframe: str,
         schema: str,
     ) -> None:
+        """Refuse any feed but sip, then load the column list from the schema file."""
         if feed != "sip":
             raise RuntimeError("feed must be sip")
         self.symbol = symbol
@@ -34,19 +40,27 @@ class Bars:
         self.columns = DB.parse_schema(
             schema,
         )
-    
+
     def collect(
         self,
         client: Client,
         run_id: str,
+        key: str,
+        secret: str,
     ) -> int:
+        """Fetch every bar after the last stored one, write them, and return the row count.
+
+        run_id is not used yet. The signature matches the job runner.
+        """
         del run_id
         data = StockHistoricalDataClient(
-            require_env("ALPACA_KEY"),
-            require_env("ALPACA_SECRET"),
+            key,
+            secret,
         )
         request = StockBarsRequest(
             symbol_or_symbols=self.symbol,
+            # ponytail: only 1Hour is fetched. self.timeframe is a label stored in each row, not parsed.
+            # Upgrade path: map the label to a TimeFrame before adding another size.
             timeframe=TimeFrame.Hour,
             start=self.cursor(
                 DB.latest(
@@ -86,6 +100,7 @@ class Bars:
         self,
         latest: datetime | None,
     ) -> datetime:
+        """Where to start: 2016-01-01 on the first run, else just after the last stored bar."""
         if latest is None:
             return datetime(2016, 1, 1, tzinfo=UTC)
         # Start after the last insert. The same bar is not written again.
@@ -95,6 +110,7 @@ class Bars:
         self,
         bar: Any,
     ) -> tuple[Any, ...]:
+        """Build one row, in schema column order."""
         return tuple(
             map(
                 lambda column: self.value(
@@ -110,6 +126,7 @@ class Bars:
         column: dict[str, Any],
         bar: Any,
     ) -> Any:
+        """Value of one column. The job fills the key columns. Alpaca fills the rest by name."""
         name = str(column["name"])
         if name == "id":
             return uuid4()
@@ -131,6 +148,7 @@ class Bars:
         kind: str,
         raw: Any,
     ) -> Any:
+        """Convert an Alpaca value to the schema type. Numbers go through str, so no float error."""
         if raw is None:
             return None
         if kind == "numeric":
@@ -149,6 +167,7 @@ class Bars:
         self,
         barset: Any,
     ) -> list[Any]:
+        """Alpaca returns a BarSet or a plain dict. Give back this symbol's bars, or [] if none."""
         data = getattr(barset, "data", None)
         if isinstance(data, dict) and self.symbol in data:
             return list(data[self.symbol])

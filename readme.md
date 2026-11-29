@@ -45,7 +45,7 @@ There is no single app. Each runnable is a directory under `services/`, with its
 
 `services/data/src` is the Python package. Imports stay `src.*`. CI runs a service's unit tests only when that service has `tests/test_*.py`.
 
-The directory and code say `data`. The image, the Cloud Run jobs, and the workflow `service:` input still say `collector` in [`infra/`](infra) and [`.github/workflows/`](.github/workflows). Those names are unchanged here until the rename lands.
+The directory and code say `data`. Build passes that directory name to the image workflow. The Cloud Run jobs still say `collector` in [`infraestructure/`](infraestructure). Those names are unchanged here until the rename lands.
 
 The image build context is the repo root. [`services/data/.dockerignore`](services/data/.dockerignore) allows only the service's `entrypoint.py`, `requirements.txt`, and `src/**/*.py`. The jobs also read `config/bot.yml` and `dbt/models/base/base_bar.yml` at runtime. Tests stay out of the image.
 
@@ -87,7 +87,7 @@ The GCP project already exists. The default region is `us-central1`. Cloud Sched
 
 ```bash
 gcloud sql instances patch moneybot --project "$PROJECT_ID" --no-deletion-protection --quiet
-terraform -chdir=infra state rm \
+terraform -chdir=infraestructure state rm \
   google_sql_database_instance.main \
   google_sql_database.bot \
   google_sql_user.bot
@@ -106,7 +106,7 @@ Create a service account named `moneybot-sa` and download the JSON. Before the f
 
 Terraform state lives in the bucket `PROJECT_ID-moneybot-tfstate`. Alpaca keys live in GitHub Secrets and in Secret Manager. There is no database password.
 
-A push to `main` runs **Deploy**. That workflow calls [test.yml](.github/workflows/test.yml), then [infra.yml](.github/workflows/infra.yml) with action `infra`, then [build.yml](.github/workflows/build.yml). Build calls [build-service-image.yml](.github/workflows/build-service-image.yml), which has no manual trigger. For `collector` it hashes `Dockerfile` and `requirements.txt`. If `collector-bedrock:<sha>` is missing, the runner builds `--target bedrock`. Then it hashes the service directory, `config/`, and `dbt/models/base/`. If `collector:<sha>` is missing, it builds with `BEDROCK_IMAGE` set to that bedrock URI, so a code change does not reinstall dependencies. Then it moves `collector:latest` to that image. The apply creates Artifact Registry, the BigQuery dataset and tables, Cloud Build IAM, and the empty Alpaca secrets. On the first deploy it does not create the jobs. Once `collector:latest` exists, that apply passes it as `image`, so the jobs stay (an empty `image` would destroy them). After the image push, Build updates every job that runs `collector` to the new content tag, because a job pins the image digest when it is created or updated. If that apply fails because the Cloud Build account or the Scheduler agent does not exist yet, run **Deploy** again.
+A merged pull request into `main` runs **Deploy**. Direct pushes to `main` are rejected. An open pull request does not run it. That workflow calls [02_test.yml](.github/workflows/02_test.yml), then [03_infra.yml](.github/workflows/03_infra.yml) with action `infra`, then [04_build.yml](.github/workflows/04_build.yml). Build lists each `services/<service>/Dockerfile` and calls [05_build_service_image.yml](.github/workflows/05_build_service_image.yml) once per service. That workflow has no manual trigger. For each service it hashes `Dockerfile` and `requirements.txt`. If `<service>-bedrock:<sha>` is missing, the runner builds `--target bedrock`. Then it hashes the service directory, `config/`, and `dbt/models/base/`. If `<service>:<sha>` is missing, it builds with `BEDROCK_IMAGE` set to that bedrock URI, so a code change does not reinstall dependencies. Then it moves `<service>:latest` to that image. The apply creates Artifact Registry, the BigQuery dataset and tables, Cloud Build IAM, and the empty Alpaca secrets. On the first deploy it does not create the jobs. Once `collector:latest` exists, that apply passes it as `image`, so the jobs stay (an empty `image` would destroy them). After the image push, Build updates every job that runs that service to the new content tag, because a job pins the image digest when it is created or updated. If that apply fails because the Cloud Build account or the Scheduler agent does not exist yet, re-run the failed Deploy.
 
 Then, from **Actions → Infra**, in this order:
 
@@ -115,22 +115,22 @@ Then, from **Actions → Infra**, in this order:
 
 Action `schema` runs dbt against BigQuery. The tables already exist after `infra`. A dbt model must not use the table ids `runs`, `signals`, `orders`, `account_snapshots`, `position_snapshots`, or `base_bar`.
 
-Every push and every pull request runs the test workflow. A service with no `tests/test_*.py` is skipped. Every push to `main` publishes the image again. Changing `config/bot.yml` is a push to `main`. That file is not in the tree after `d15b751`. The jobs read it through `BOT_CONFIG` and refuse to run without `mode: live` and `feed: sip`, so it has to be back before the image runs.
+That merge is the only test run. A service with no `tests/test_*.py` is skipped. The same run publishes the image. Changing `config/bot.yml` ships when that change merges into `main`. That file is not in the tree after `d15b751`. The jobs read it through `BOT_CONFIG` and refuse to run without `mode: live` and `feed: sip`, so it has to be back before the image runs.
 
 ## Infrastructure
 
-GCP layout for moneybot. Terraform in `infra/` creates it.
+GCP layout for moneybot. Terraform in `infraestructure/` creates it.
 
-### What `infra/` owns
+### What `infraestructure/` owns
 
 | File | What it holds |
 | --- | --- |
-| [`terraform.tf`](infra/terraform.tf) | Terraform and provider version pins |
-| [`backend.tf`](infra/backend.tf) | GCS state backend. The bucket name is passed at `init` |
-| [`providers.tf`](infra/providers.tf) | Google provider, project, and region |
-| [`variables.tf`](infra/variables.tf) | Inputs. An empty `image` skips the jobs |
-| [`main.tf`](infra/main.tf) | Every resource |
-| [`outputs.tf`](infra/outputs.tf) | Image repository and BigQuery dataset id |
+| [`terraform.tf`](infraestructure/terraform.tf) | Terraform and provider version pins |
+| [`backend.tf`](infraestructure/backend.tf) | GCS state backend. The bucket name is passed at `init` |
+| [`providers.tf`](infraestructure/providers.tf) | Google provider, project, and region |
+| [`variables.tf`](infraestructure/variables.tf) | Inputs. An empty `image` skips the jobs |
+| [`main.tf`](infraestructure/main.tf) | Every resource |
+| [`outputs.tf`](infraestructure/outputs.tf) | Image repository and BigQuery dataset id |
 
 Two applies share this config:
 
@@ -178,7 +178,7 @@ Scheduler and the jobs run in `America/New_York`. The job uses its own service a
 
 | Account | Used by | Can do |
 | --- | --- | --- |
-| `moneybot-sa` | GitHub Actions | Apply this config and submit Cloud Build. Roles are `google_project_iam_member.deployer` in [`main.tf`](infra/main.tf) |
+| `moneybot-sa` | GitHub Actions | Apply this config and submit Cloud Build. Roles are `google_project_iam_member.deployer` in [`main.tf`](infraestructure/main.tf) |
 | `moneybot-job` | The Cloud Run jobs | Edit the BigQuery dataset, run query jobs, read the two Alpaca secrets, pull the image |
 | `moneybot-scheduler` | Cloud Scheduler | Call `jobs.run` |
 | Cloud Build service account | `gcloud builds submit` | Push the image, update a job, write logs, act as `moneybot-job` |
@@ -191,4 +191,4 @@ The Cloud Build account and the Scheduler agent do not exist until their APIs ha
 - The GCP project. It already exists.
 - The state bucket. The Infra workflow creates `PROJECT_ID-moneybot-tfstate` before apply.
 - Alpaca secret versions. The Infra workflow action `secrets` adds them.
-- The container image. [build-service-image.yml](.github/workflows/build-service-image.yml) builds it on the GitHub runner, from the repo root. A new service adds `services/<service>/Dockerfile` and its `.dockerignore`, and [build.yml](.github/workflows/build.yml) calls Build image with that service name.
+- The container image. [05_build_service_image.yml](.github/workflows/05_build_service_image.yml) builds it on the GitHub runner, from the repo root. A new service adds `services/<service>/Dockerfile` and its `.dockerignore`. [04_build.yml](.github/workflows/04_build.yml) calls Build image once per such directory.

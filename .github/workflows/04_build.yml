@@ -1,0 +1,39 @@
+# Deploy calls this. One 05 run per services/*/Dockerfile.
+name: Build
+
+on:
+  workflow_call:
+  workflow_dispatch:
+
+jobs:
+  list:
+    name: List services
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      services: ${{ steps.list.outputs.services }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: List services
+        id: list
+        run: |
+          services=$(find services -mindepth 1 -maxdepth 1 -type d | while read -r dir; do
+            test -f "$dir/Dockerfile" && basename "$dir"
+          done | jq -R . | jq -sc .)
+          echo "services=$services" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: ${{ matrix.service }}
+    needs: list
+    permissions:
+      contents: read
+    strategy:
+      matrix:
+        service: ${{ fromJson(needs.list.outputs.services) }}
+    uses: ./.github/workflows/0401_build_service_image.yml
+    secrets: inherit
+    with:
+      service: ${{ matrix.service }}

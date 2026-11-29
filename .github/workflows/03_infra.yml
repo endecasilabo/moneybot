@@ -65,10 +65,10 @@ jobs:
         run: |
           region="${REGION:-us-central1}"
           test -n "$PROJECT_ID" || { echo "PROJECT_ID is required"; exit 1; }
-          state_bucket="${PROJECT_ID}-moneybot-tfstate"
+          state_bucket="moneybot-tfstate-prod"
           gcloud storage buckets describe "gs://${state_bucket}" --project "$PROJECT_ID" >/dev/null 2>&1 || \
             gcloud storage buckets create "gs://${state_bucket}" --project "$PROJECT_ID" --location "$region" --uniform-bucket-level-access
-          terraform -chdir=infra init -input=false -reconfigure \
+          terraform -chdir=infraestructure init -input=false -reconfigure \
             -backend-config="bucket=${state_bucket}" -backend-config="prefix=moneybot"
 
       - name: Terraform apply
@@ -79,12 +79,12 @@ jobs:
         run: |
           region="${REGION:-us-central1}"
           # An empty image removes the jobs from the config, so Terraform would destroy them.
-          # Once collector:latest exists, infra applies with it and keeps the jobs.
-          image="${region}-docker.pkg.dev/${PROJECT_ID}/moneybot/collector:latest"
+          # Once data:latest exists, infra applies with it and keeps the jobs.
+          image="${region}-docker.pkg.dev/${PROJECT_ID}/moneybot/data:latest"
           if ! gcloud artifacts docker images describe "$image" --project "$PROJECT_ID" >/dev/null 2>&1; then
             image=""
           fi
-          terraform -chdir=infra apply -input=false -auto-approve \
+          terraform -chdir=infraestructure apply -input=false -auto-approve \
             -var="project_id=${PROJECT_ID}" -var="region=${region}" -var="image=${image}"
 
       - name: Terraform apply jobs
@@ -94,8 +94,8 @@ jobs:
           REGION: ${{ vars.GCP_REGION }}
         run: |
           region="${REGION:-us-central1}"
-          image="${region}-docker.pkg.dev/${PROJECT_ID}/moneybot/collector:latest"
-          terraform -chdir=infra apply -input=false -auto-approve \
+          image="${region}-docker.pkg.dev/${PROJECT_ID}/moneybot/data:latest"
+          terraform -chdir=infraestructure apply -input=false -auto-approve \
             -var="project_id=${PROJECT_ID}" -var="region=${region}" -var="image=${image}"
 
       - name: Load Alpaca secrets

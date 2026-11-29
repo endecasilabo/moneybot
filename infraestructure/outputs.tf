@@ -6,11 +6,11 @@ output "image_repository" {
 }
 
 output "dataset_id" {
-  description = "BigQuery dataset id. The job receives this as BQ_DATASET."
-  value       = google_bigquery_dataset.bot.dataset_id
+  description = "BigQuery dataset the jobs write. The job receives this as BQ_DATASET."
+  value       = google_bigquery_dataset.layer["external"].dataset_id
 }
 
-output "bigquery_dataset" {
-  description = "Dataset the jobs write to, as project.dataset."
-  value       = "${var.project_id}.${google_bigquery_dataset.bot.dataset_id}"
+output "datasets" {
+  description = "external, staging, intermediate, and mart."
+  value       = [for name in local.layers : google_bigquery_dataset.layer[name].dataset_id]
 }

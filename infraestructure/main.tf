@@ -8,13 +8,8 @@ data "google_project" "this" {}
 locals {
   # One entry per Cloud Run job. args is the moneybot subcommand.
   jobs = {
-    snapshot = {
-      args    = ["snapshot"]
-      cron    = var.snapshot_cron
-      timeout = "300s"
-    }
     bars = {
-      args = ["bars"]
+      args = ["hourly"]
       cron = var.bars_cron
       # The first run backfills hourly bars since 2016 in one execution.
       timeout = "1800s"
@@ -85,12 +80,14 @@ resource "google_artifact_registry_repository" "bot" {
   depends_on    = [time_sleep.ready]
 }
 
-# Collector tables. The jobs write rows. dbt must not reuse these table ids.
-# base_bar column set matches dbt/models/base/base_bar.yml.
+# Four BigQuery datasets. external holds the raw tables the jobs write.
+# staging, intermediate, and mart are empty here. dbt builds those.
+# bar column set matches dbt/models/external/bar.yml.
 
 locals {
+  layers = toset(["external", "staging", "intermediate", "mart"])
   tables = {
-    runs = [
+    ext_run = [
       { name = "id", type = "STRING", mode = "REQUIRED" },
       { name = "job", type = "STRING", mode = "REQUIRED" },
       { name = "status", type = "STRING", mode = "REQUIRED" },
@@ -98,50 +95,7 @@ locals {
       { name = "started_at", type = "TIMESTAMP", mode = "REQUIRED" },
       { name = "finished_at", type = "TIMESTAMP" },
     ]
-    signals = [
-      { name = "run_id", type = "STRING", mode = "REQUIRED" },
-      { name = "symbol", type = "STRING", mode = "REQUIRED" },
-      { name = "session_date", type = "DATE", mode = "REQUIRED" },
-      { name = "last_price", type = "NUMERIC", mode = "REQUIRED" },
-      { name = "sma_trend", type = "FLOAT64" },
-      { name = "sma_trend_prev", type = "FLOAT64" },
-      { name = "sma_exit", type = "FLOAT64" },
-      { name = "trend_ok", type = "BOOL", mode = "REQUIRED" },
-      { name = "pullback_ok", type = "BOOL", mode = "REQUIRED" },
-      { name = "in_position", type = "BOOL", mode = "REQUIRED" },
-      { name = "action", type = "STRING", mode = "REQUIRED" },
-      { name = "reason", type = "STRING", mode = "REQUIRED" },
-    ]
-    orders = [
-      { name = "client_order_id", type = "STRING", mode = "REQUIRED" },
-      { name = "run_id", type = "STRING", mode = "REQUIRED" },
-      { name = "alpaca_order_id", type = "STRING" },
-      { name = "symbol", type = "STRING", mode = "REQUIRED" },
-      { name = "side", type = "STRING", mode = "REQUIRED" },
-      { name = "qty", type = "INT64", mode = "REQUIRED" },
-      { name = "time_in_force", type = "STRING", mode = "REQUIRED" },
-      { name = "status", type = "STRING" },
-      { name = "filled_avg_price", type = "NUMERIC" },
-      { name = "error", type = "STRING" },
-    ]
-    account_snapshots = [
-      { name = "run_id", type = "STRING", mode = "REQUIRED" },
-      { name = "equity", type = "NUMERIC" },
-      { name = "cash", type = "NUMERIC" },
-      { name = "buying_power", type = "NUMERIC" },
-      { name = "portfolio_value", type = "NUMERIC" },
-      { name = "open_orders", type = "JSON", mode = "REQUIRED" },
-    ]
-    position_snapshots = [
-      { name = "run_id", type = "STRING", mode = "REQUIRED" },
-      { name = "symbol", type = "STRING", mode = "REQUIRED" },
-      { name = "qty", type = "NUMERIC", mode = "REQUIRED" },
-      { name = "avg_entry_price", type = "NUMERIC" },
-      { name = "market_value", type = "NUMERIC" },
-      { name = "unrealized_pl", type = "NUMERIC" },
-      { name = "current_price", type = "NUMERIC" },
-    ]
-    base_bar = [
+    ext_bar = [
       { name = "id", type = "STRING", mode = "REQUIRED" },
       { name = "symbol", type = "STRING", mode = "REQUIRED" },
       { name = "feed", type = "STRING", mode = "REQUIRED" },
@@ -158,15 +112,16 @@ locals {
   }
 }
 
-resource "google_bigquery_dataset" "bot" {
-  dataset_id = "moneybot"
+resource "google_bigquery_dataset" "layer" {
+  for_each   = local.layers
+  dataset_id = each.key
   location   = var.bq_location
   depends_on = [time_sleep.ready]
 }
 
-resource "google_bigquery_table" "bot" {
+resource "google_bigquery_table" "external" {
   for_each            = local.tables
-  dataset_id          = google_bigquery_dataset.bot.dataset_id
+  dataset_id          = google_bigquery_dataset.layer["external"].dataset_id
   table_id            = each.key
   deletion_protection = true
   schema              = jsonencode(each.value)
@@ -206,7 +161,7 @@ resource "google_service_account" "scheduler" {
 }
 
 resource "google_bigquery_dataset_iam_member" "job_editor" {
-  dataset_id = google_bigquery_dataset.bot.dataset_id
+  dataset_id = google_bigquery_dataset.layer["external"].dataset_id
   role       = "roles/bigquery.dataEditor"
   member     = "serviceAccount:${google_service_account.job.email}"
 }
@@ -264,7 +219,7 @@ resource "google_cloud_run_v2_job" "bot" {
 
         env {
           name  = "BOT_CONFIG"
-          value = "/app/config/bot.yml"
+          value = "/app/config.yml"
         }
         env {
           name  = "GCP_PROJECT"
@@ -272,7 +227,7 @@ resource "google_cloud_run_v2_job" "bot" {
         }
         env {
           name  = "BQ_DATASET"
-          value = google_bigquery_dataset.bot.dataset_id
+          value = google_bigquery_dataset.layer["external"].dataset_id
         }
         env {
           name  = "BQ_LOCATION"
@@ -302,7 +257,7 @@ resource "google_cloud_run_v2_job" "bot" {
 
   depends_on = [
     time_sleep.ready,
-    google_bigquery_table.bot,
+    google_bigquery_table.external,
     google_bigquery_dataset_iam_member.job_editor,
     google_project_iam_member.job_bq,
     google_secret_manager_secret_iam_member.job_alpaca_key,
