@@ -15,7 +15,7 @@
 
 with bar as (
     select
-        cast(id as string) as external_bar_id,
+        cast(id as string) as bar_id,
         cast(symbol as string) as symbol,
         cast(feed as string) as feed,
         cast(timeframe as string) as timeframe,
@@ -32,7 +32,7 @@ with bar as (
 )
 
 select
-    external_bar_id,
+    bar_id,
     symbol,
     feed,
     timeframe,
