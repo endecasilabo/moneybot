@@ -31,7 +31,9 @@ with bar as (
     where timeframe = '1Hour'
 )
 
+-- The lint jinja templater cannot resolve dbt_utils; dbt renders the macro.
 select
+    {{ dbt_utils.generate_surrogate_key(['symbol', 'feed', 'timeframe', 'ts']) }} as id, -- noqa: TMP, PRS, LT02, LT05, ST06
     bar_id,
     symbol,
     feed,
@@ -43,9 +45,7 @@ select
     close,
     volume,
     trade_count,
-    vwap,
-    -- sqlfluff's jinja templater cannot resolve dbt_utils; dbt renders the macro.
-    {{ dbt_utils.generate_surrogate_key(['symbol', 'feed', 'timeframe', 'ts']) }} as id -- noqa: TMP, PRS, LT02, LT05
+    vwap
 from bar
 {% if is_incremental() %}
     where ts > (
