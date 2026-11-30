@@ -83,7 +83,7 @@ jobs:
           terraform -chdir=infraestructure apply -input=false -auto-approve \
             -var="project_id=${PROJECT_ID}" -var="region=${region}" -var="image=${image}"
 
-      - name: Load Alpaca secrets
+      - name: Load Secrets
         if: inputs.action == 'secrets'
         env:
           PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
