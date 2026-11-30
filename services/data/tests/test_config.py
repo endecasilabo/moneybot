@@ -21,6 +21,7 @@ class TestConfig(unittest.TestCase):
         )
         symbols = calls[0].spec.symbols
         self.assertEqual(len(symbols), 76)
+        self.assertEqual(len(set(symbols)), len(symbols))
         self.assertEqual(symbols[:3], ["VOO", "IVV", "SPY"])
 
     def test_backfill_run_fills_both_timeframes_for_the_universe(self) -> None:
@@ -39,6 +40,15 @@ class TestConfig(unittest.TestCase):
         )
         self.assertEqual(len(calls[0].spec.symbols), 76)
 
+    def test_dbt_run_has_one_job_and_no_symbols(self) -> None:
+        path = ROOT / "services/data/config.yml"
+        with patch.dict(os.environ, {"BOT_CONFIG": str(path)}):
+            calls = Config.load().calls("dbt")
+        self.assertEqual(
+            [(call.spec.name, call.spec.kind, call.spec.symbols) for call in calls],
+            [("dbt_build", "dbt", [])],
+        )
+
     def test_env_names_are_in_environment(self) -> None:
         config = yaml.safe_load((ROOT / "services/data/config.yml").read_text())
         catalog = yaml.safe_load((ROOT / "environment.yml").read_text())
@@ -53,7 +63,9 @@ class TestConfig(unittest.TestCase):
         self.assertEqual(missing, [])
         self.assertEqual(config["env"]["feed"], "sip")
         self.assertEqual(config["env"]["mode"], "live")
-        self.assertEqual(config["symbols"], [{"base": ["SPY"]}, {"etf": "./etfs.json"}])
+        self.assertEqual(
+            config["symbols"], [{"base": ["SPY"]}, {"etf": "./assets/etfs.txt"}]
+        )
         job = config["jobs"]["hourly_bar"]
         self.assertEqual(job["bars"], "ext_bar")
         self.assertEqual(job["schema"], "schemas.bar")

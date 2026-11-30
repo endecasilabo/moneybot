@@ -199,6 +199,18 @@ class TestRequire(unittest.TestCase):
                 load().require()
 
 
+class TestSymbols(unittest.TestCase):
+    def test_a_ticker_listed_twice_runs_once_in_order(self) -> None:
+        def change(raw: dict[str, Any]) -> None:
+            raw["symbols"] = [
+                {"base": ["SPY", "qqq", "spy"]},
+                {"tech": ["QQQ", "AAPL"]},
+            ]
+
+        symbols = load(change).calls("hourly")[0].spec.symbols
+        self.assertEqual(symbols, ["SPY", "QQQ", "AAPL"])
+
+
 class TestBarsJob(unittest.TestCase):
     def test_sums_rows_over_every_symbol(self) -> None:
         spec = load().calls("hourly")[0].spec

@@ -1,6 +1,5 @@
 from pathlib import Path
 from typing import Any
-import json
 import sys
 import os
 
@@ -10,13 +9,14 @@ import yaml
 from src.assets import Assets
 from src.bars import Bars
 from src.db import DB
+from src.dbt_job import DbtJob
 
 
 class Spec:
     """One job from config.yml, with its symbols filled in by the run that uses it."""
 
     _FIELDS = ("schema", "run", "bars")
-    _KINDS = ("bars", "backfill", "asset")
+    _KINDS = ("bars", "backfill", "asset", "dbt")
 
     def __init__(
         self,
@@ -153,7 +153,7 @@ class Config:
     def _groups(section: Any, base: Path) -> dict[str, list[str]]:
         """Named symbol lists. Accepts {name: [..]} or [{name: [..]}]. Tickers are upper-cased.
 
-        A group can also be a path to a JSON file with a symbols list, relative to base (the config folder).
+        A group can also be a path to a text file of tickers, relative to base (the config folder).
         """
         items: list[tuple[Any, Any]] = []
         if isinstance(section, dict):
@@ -185,11 +185,14 @@ class Config:
 
     @staticmethod
     def _symbols_file(path: Path, name: str) -> list[Any]:
-        """Read the symbols list from a JSON file. Stops the process when the file has no list."""
-        data = json.loads(path.read_text())
-        if not isinstance(data, dict) or not isinstance(data.get("symbols"), list):
-            raise SystemExit(f"symbols.{name} file must have a symbols list: {path}")
-        return data["symbols"]
+        """Read tickers from a text file: one per line, # starts a comment. Stops when there are none."""
+        lines = (
+            line.split("#", 1)[0].strip() for line in path.read_text().splitlines()
+        )
+        symbols = [line for line in lines if line]
+        if not symbols:
+            raise SystemExit(f"symbols.{name} file has no tickers: {path}")
+        return symbols
 
     @staticmethod
     def _resolve(groups: dict[str, list[str]], refs: Any, where: str) -> list[str]:
@@ -206,7 +209,8 @@ class Config:
             if symbols is None:
                 raise SystemExit(f"missing symbol group {name}")
             found.extend(symbols)
-        return found
+        # A ticker listed twice, in one group or two, runs once. Order is kept.
+        return list(dict.fromkeys(found))
 
     @classmethod
     def _runs(
@@ -228,7 +232,11 @@ class Config:
                 if spec is None:
                     raise SystemExit(f"{name} uses unknown job {job_name}")
                 refs = job_body.get("symbols") if isinstance(job_body, dict) else None
-                symbols = cls._resolve(groups, refs, f"{name}.{job_name}")
+                symbols = (
+                    []
+                    if spec.kind == "dbt"
+                    else cls._resolve(groups, refs, f"{name}.{job_name}")
+                )
                 calls.append(Call(spec.with_symbols(symbols)))
             runs[name.strip()] = calls
         return runs
@@ -250,6 +258,21 @@ class Config:
         kind = body.get("kind", "bars")
         if kind not in Spec._KINDS:
             raise SystemExit(f"{name}.kind must be one of {list(Spec._KINDS)}")
+        if kind == "dbt":
+            # dbt has no bars, schema, or symbols. It only needs the run table for its status row.
+            run = cls._strings(body, name, ("run",))["run"]
+            return Spec(
+                name.strip(),
+                timeframe="",
+                feed=fixed["feed"],
+                mode=fixed["mode"],
+                symbols=[],
+                schema="",
+                run=run,
+                bars="",
+                delay_minutes=0,
+                kind=kind,
+            )
         keys = Spec._FIELDS + (() if kind == "asset" else ("timeframe",))
         fields = cls._strings(body, name, keys)
         fields.setdefault("timeframe", "")
@@ -305,7 +328,9 @@ class Job:
         with DB.connect(cfg.env) as client:
             run_id = DB.start_run(client, spec.name, spec.run)
             try:
-                if spec.kind == "asset":
+                if spec.kind == "dbt":
+                    detail = DbtJob.run(Config.path().parent / "dbt")
+                elif spec.kind == "asset":
                     detail = AssetJob.run(client, cfg, spec)
                 else:
                     detail = BarsJob.run(client, run_id, cfg, spec)

@@ -1,0 +1,35 @@
+# Manual only. Runs the backfill Cloud Run job and waits for it. The job has no scheduler.
+name: 📥 Backfill
+
+on:
+  workflow_dispatch:
+
+# One backfill at a time. A second run waits instead of writing the same bars twice.
+concurrency:
+  group: moneybot-backfill
+  cancel-in-progress: false
+
+jobs:
+  run:
+    name: Backfill
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Authenticate to GCP
+        uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+
+      - name: Set up gcloud
+        uses: google-github-actions/setup-gcloud@v2
+
+      # --wait returns non-zero when the execution fails, so this step fails with it.
+      - name: Execute backfill job
+        env:
+          PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
+          REGION: ${{ vars.GCP_REGION || 'us-central1' }}
+        run: |
+          set -euo pipefail
+          test -n "$PROJECT_ID"
+          gcloud run jobs execute backfill --region "$REGION" --project "$PROJECT_ID" --wait

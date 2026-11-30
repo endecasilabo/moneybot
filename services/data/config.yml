@@ -22,11 +22,11 @@ schemas:
 
 # Named symbol groups. A run refers to one as symbols.<name>.
 # Each item is one group: the key is the name, the list is the tickers.
-# A group can also be a path to a JSON file with a "symbols" list, relative to this file.
+# A group can also be a path to a text file: one ticker per line, # starts a comment.
 symbols:
   - base:
     - SPY
-  - etf: ./etfs.json
+  - etf: ./assets/etfs.txt
 
 # Job templates. They say how to read bars and which BigQuery tables to write.
 # They do not list symbols. The run does that.
@@ -62,6 +62,9 @@ jobs:
     schema: schemas.asset
     run: ext_run
     bars: ext_asset                   # Table name for asset rows, not bars. Appended every run
+  dbt_build:
+    kind: dbt                         # Runs `dbt build` on the dbt project in the image. No symbols
+    run: ext_run                      # Same status row as the data jobs
 
 # Runs. python entrypoint.py hourly executes each job below, in order.
 # symbols lists groups from the symbols section. The job runs once per ticker in those groups.
@@ -83,6 +86,10 @@ runs:
       daily_bar:
         symbols:
           - symbols.etf
+  # The Cloud Run job named dbt runs this. Workflow runs it after data.
+  dbt:
+    jobs:
+      dbt_build: {}
   # Manual: gcloud run jobs execute backfill. The Cloud Run job named backfill runs this.
   backfill:
     jobs:

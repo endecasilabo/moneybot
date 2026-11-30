@@ -4,7 +4,7 @@ moneybot:
     bigquery:
       type: bigquery
       method: oauth
-      project: "{{ env_var('PROJECT_ID') }}"
+      project: "{{ env_var('GCP_PROJECT') }}"
       dataset: staging
       location: "{{ env_var('BQ_LOCATION', 'US') }}"
       threads: 3

@@ -8,16 +8,19 @@ data "google_project" "this" {}
 locals {
   # One entry per Cloud Run job. args is the moneybot subcommand.
   jobs = {
+    # No scheduler per job. The pipeline workflow runs data, then dbt, on bars_cron.
     data = {
       args = ["hourly"]
-      cron = var.bars_cron
       # The first run backfills hourly bars since 2016 in one execution.
       timeout = "1800s"
     }
+    dbt = {
+      args    = ["dbt"]
+      timeout = "3600s"
+    }
     backfill = {
       args = ["backfill"]
-      # Empty cron means no scheduler. Run it by hand: gcloud run jobs execute backfill.
-      cron = ""
+      # No scheduler. Run it by hand: gcloud run jobs execute backfill, or the backfill GitHub workflow.
       # Raise this for a bigger backfill. Cloud Run allows up to 86400s.
       timeout = "3600s"
     }
@@ -36,6 +39,7 @@ locals {
     "roles/artifactregistry.admin",
     "roles/run.admin",
     "roles/cloudscheduler.admin",
+    "roles/workflows.admin",
     "roles/secretmanager.admin",
     "roles/cloudbuild.builds.editor",
     "roles/iam.serviceAccountAdmin",
@@ -55,6 +59,8 @@ resource "google_project_service" "apis" {
     "run.googleapis.com",
     "bigquery.googleapis.com",
     "cloudscheduler.googleapis.com",
+    "workflows.googleapis.com",
+    "workflowexecutions.googleapis.com",
     "secretmanager.googleapis.com",
     "artifactregistry.googleapis.com",
     "cloudbuild.googleapis.com",
@@ -167,11 +173,18 @@ resource "google_secret_manager_secret" "alpaca_secret" {
 }
 
 # job: the Cloud Run process. Writes BigQuery, reads secrets, and pulls the image.
-# scheduler: Cloud Scheduler calls jobs.run as this account.
+# workflow: runs the data and dbt jobs in order, as this account.
+# scheduler: Cloud Scheduler starts a workflow execution as this account.
 
 resource "google_service_account" "job" {
   account_id   = "moneybot-job"
   display_name = "moneybot Cloud Run job"
+  depends_on   = [time_sleep.ready]
+}
+
+resource "google_service_account" "workflow" {
+  account_id   = "moneybot-workflow"
+  display_name = "moneybot pipeline workflow"
   depends_on   = [time_sleep.ready]
 }
 
@@ -181,8 +194,10 @@ resource "google_service_account" "scheduler" {
   depends_on   = [time_sleep.ready]
 }
 
+# dbt writes staging, intermediate, and mart, so the job editor needs every layer.
 resource "google_bigquery_dataset_iam_member" "job_editor" {
-  dataset_id = google_bigquery_dataset.layer["external"].dataset_id
+  for_each   = local.layers
+  dataset_id = google_bigquery_dataset.layer[each.key].dataset_id
   role       = "roles/bigquery.dataEditor"
   member     = "serviceAccount:${google_service_account.job.email}"
 }
@@ -219,6 +234,13 @@ resource "google_service_account_iam_member" "scheduler_token_creator" {
   role               = "roles/iam.serviceAccountTokenCreator"
   member             = local.scheduler_agent
   depends_on         = [time_sleep.ready]
+}
+
+# The workflow starts each job as moneybot-workflow. The scheduler only starts the workflow.
+resource "google_project_iam_member" "workflow_logs" {
+  project = var.project_id
+  role    = "roles/logging.logWriter"
+  member  = "serviceAccount:${google_service_account.workflow.email}"
 }
 
 # Skipped while var.image is empty. Same image, one Cloud Run job per entry in local.jobs.
@@ -287,27 +309,42 @@ resource "google_cloud_run_v2_job" "bot" {
   ]
 }
 
-# POST :run with an empty JSON body. OAuth token belongs to moneybot-scheduler.
-
-resource "google_cloud_run_v2_job_iam_member" "invoker" {
+resource "google_cloud_run_v2_job_iam_member" "workflow_executor" {
   for_each = local.active_jobs
   name     = google_cloud_run_v2_job.bot[each.key].name
   location = var.region
-  role     = "roles/run.invoker"
-  member   = "serviceAccount:${google_service_account.scheduler.email}"
+  role     = "roles/run.jobsExecutor"
+  member   = "serviceAccount:${google_service_account.workflow.email}"
 }
 
-resource "google_cloud_scheduler_job" "bot" {
-  for_each    = { for name, job in local.active_jobs : name => job if job.cron != "" }
-  name        = each.key
+# The pipeline: data, then dbt. Source is pipeline.yaml. Created before the image so the name exists.
+resource "google_workflows_workflow" "pipeline" {
+  name            = "moneybot-pipeline"
+  region          = var.region
+  service_account = google_service_account.workflow.name
+  source_contents = file("${path.module}/pipeline.yaml")
+  depends_on      = [time_sleep.ready]
+}
+
+resource "google_project_iam_member" "scheduler_invoker" {
+  project = var.project_id
+  role    = "roles/workflows.invoker"
+  member  = "serviceAccount:${google_service_account.scheduler.email}"
+}
+
+# Replaces the per-job schedulers. Starts one workflow execution on bars_cron.
+# POST to the executions endpoint with an empty JSON body. OAuth token belongs to moneybot-scheduler.
+resource "google_cloud_scheduler_job" "pipeline" {
+  count       = var.image == "" ? 0 : 1
+  name        = "moneybot-pipeline"
   region      = var.region
-  schedule    = each.value.cron
+  schedule    = var.bars_cron
   time_zone   = "America/New_York"
-  description = "Run moneybot ${each.key}"
+  description = "Run moneybot data, then dbt"
 
   http_target {
     http_method = "POST"
-    uri         = "https://run.googleapis.com/v2/projects/${var.project_id}/locations/${var.region}/jobs/${google_cloud_run_v2_job.bot[each.key].name}:run"
+    uri         = "https://workflowexecutions.googleapis.com/v1/${google_workflows_workflow.pipeline.id}/executions"
     body        = base64encode("{}")
     headers = {
       "Content-Type" = "application/json"
@@ -320,7 +357,7 @@ resource "google_cloud_scheduler_job" "bot" {
 
   depends_on = [
     time_sleep.ready,
-    google_cloud_run_v2_job_iam_member.invoker,
+    google_project_iam_member.scheduler_invoker,
     google_service_account_iam_member.scheduler_token_creator,
   ]
 }
