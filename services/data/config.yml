@@ -24,8 +24,6 @@ schemas:
 # Each item is one group: the key is the name, the list is the tickers.
 # A group can also be a path to a text file: one ticker per line, # starts a comment.
 symbols:
-  - base:
-    - SPY
   - etf: ./assets/etfs.txt
 
 # Job templates. They say how to read bars and which BigQuery tables to write.
@@ -74,7 +72,7 @@ runs:
     jobs:
       hourly_bar:
         symbols:
-          - symbols.base
+          - symbols.etf
       dbt_build: {}
   # Manual: gcloud run jobs execute data --args=etf. Use --task-timeout for a long backfill.
   etf:

@@ -72,14 +72,12 @@ class TestConfig(unittest.TestCase):
         self.assertEqual(missing, [])
         self.assertEqual(config["env"]["feed"], "sip")
         self.assertEqual(config["env"]["mode"], "live")
-        self.assertEqual(
-            config["symbols"], [{"base": ["SPY"]}, {"etf": "./assets/etfs.txt"}]
-        )
+        self.assertEqual(config["symbols"], [{"etf": "./assets/etfs.txt"}])
         job = config["jobs"]["hourly_bar"]
         self.assertEqual(job["bars"], "ext_bar")
         self.assertEqual(job["schema"], "schemas.bar")
         self.assertEqual(
-            config["runs"]["hourly"]["jobs"]["hourly_bar"]["symbols"], ["symbols.base"]
+            config["runs"]["hourly"]["jobs"]["hourly_bar"]["symbols"], ["symbols.etf"]
         )
         schema = (ROOT / "services/data" / config["schemas"]["bar"]).resolve()
         self.assertTrue(schema.is_file())
