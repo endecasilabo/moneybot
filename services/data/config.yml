@@ -24,8 +24,6 @@ schemas:
 # Each item is one group: the key is the name, the list is the tickers.
 # A group can also be a path to a text file: one ticker per line, # starts a comment.
 symbols:
-  - base:
-    - SPY
   - etf: ./assets/etfs.txt
 
 # Job templates. They say how to read bars and which BigQuery tables to write.
@@ -63,17 +61,19 @@ jobs:
     run: ext_run
     bars: ext_asset                   # Table name for asset rows, not bars. Appended every run
   dbt_build:
-    kind: dbt                         # Runs `dbt build` on the dbt project in the image. No symbols
+    kind: dbt                         # Runs `dbt build` (models and tests) on the dbt project in the image. No symbols
     run: ext_run                      # Same status row as the data jobs
 
 # Runs. python entrypoint.py hourly executes each job below, in order.
 # symbols lists groups from the symbols section. The job runs once per ticker in those groups.
 runs:
+  # The scheduled run. Bars go to external first. dbt build runs only if they all succeeded.
   hourly:
     jobs:
       hourly_bar:
         symbols:
-          - symbols.base
+          - symbols.etf
+      dbt_build: {}
   # Manual: gcloud run jobs execute data --args=etf. Use --task-timeout for a long backfill.
   etf:
     jobs:
@@ -86,7 +86,7 @@ runs:
       daily_bar:
         symbols:
           - symbols.etf
-  # The Cloud Run job named dbt runs this. Workflow runs it after data.
+  # Manual, dbt alone: gcloud run jobs execute data --args=dbt
   dbt:
     jobs:
       dbt_build: {}

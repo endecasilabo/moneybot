@@ -1,31 +1,34 @@
-"""The dbt job: runs `dbt build` on the project that ships in the image."""
+"""The dbt job: runs `dbt deps`, then `dbt build`, on the project that ships in the image."""
 
+import shutil
 from pathlib import Path
 
 from dbt.cli.main import dbtRunner
 
+WORK = Path("/tmp/dbt/project")
+
 
 class DbtJob:
-    """Runs dbt build. Target and logs go to /tmp because the image filesystem is not for writes."""
+    """Installs packages, then builds. Both run on a copy in /tmp: dbt writes packages and lock files into the project."""
 
     @staticmethod
     def run(project: Path) -> str:
-        """Build every model and test. Raises when dbt fails, so the run row ends in status error."""
-        result = dbtRunner().invoke(
-            [
-                "build",
-                "--project-dir",
-                str(project),
-                "--profiles-dir",
-                str(project),
-                "--target-path",
-                "/tmp/dbt/target",
-                "--log-path",
-                "/tmp/dbt/logs",
-            ]
-        )
-        if not result.success:
+        """Raises when deps or build fails, so the run row ends in status error."""
+        shutil.rmtree(WORK, ignore_errors=True)
+        shutil.copytree(project, WORK)
+        project_flags = ["--project-dir", str(WORK), "--profiles-dir", str(WORK)]
+        deps = dbtRunner().invoke(["deps", *project_flags])
+        if not deps.success:
+            raise RuntimeError(f"dbt deps failed: {deps.exception or 'see logs'}")
+        build_flags = [
+            "--target-path",
+            "/tmp/dbt/target",
+            "--log-path",
+            "/tmp/dbt/logs",
+        ]
+        build = dbtRunner().invoke(["build", *project_flags, *build_flags])
+        if not build.success:
             raise RuntimeError(
-                f"dbt build failed: {result.exception or 'a model or test failed, see logs'}"
+                f"dbt build failed: {build.exception or 'a model or test failed, see logs'}"
             )
         return "dbt=ok"
