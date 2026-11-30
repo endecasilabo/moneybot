@@ -1,10 +1,12 @@
-# Runs tests, then infra, then the image build when a GitHub release is published.
+# Runs tests, then infra, then the image build. Starts when a GitHub release is published,
+# or when release.yml calls it after it tags a merge to main.
 # The run uses the tagged commit, so the release is what gets deployed, not the head of main.
-name: Deploy
+name: 🚀 Deploy
 
 on:
   release:
     types: [published]
+  workflow_call:
 
 jobs:
   test:
