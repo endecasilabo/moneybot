@@ -113,6 +113,10 @@ class TestConfigLoad(unittest.TestCase):
                 lambda r: r["jobs"]["hourly_bar"].pop("bars"),
                 "hourly_bar.bars",
             ),
+            "job kind unknown": (
+                lambda r: r["jobs"]["hourly_bar"].update(kind="x"),
+                "hourly_bar.kind must be one of",
+            ),
             "run uses unknown job": (
                 lambda r: r["runs"]["hourly"]["jobs"].update(
                     other={"symbols": ["symbols.base"]}
@@ -148,7 +152,16 @@ class TestConfigLoad(unittest.TestCase):
 class TestGuard(unittest.TestCase):
     def spec(self, mode: str = "live") -> Spec:
         return Spec(
-            "j", "1Hour", "sip", mode, ["SPY"], "s.yml", "ext_run", "ext_bar", 15
+            "j",
+            "1Hour",
+            "sip",
+            mode,
+            ["SPY"],
+            "s.yml",
+            "ext_run",
+            "ext_bar",
+            15,
+            "bars",
         )
 
     def test_live_with_default_url_passes(self) -> None:
@@ -196,6 +209,15 @@ class TestBarsJob(unittest.TestCase):
         first = bars.call_args_list[0].args
         self.assertEqual(first, ("SPY", "sip", "ext_bar", "1Hour", spec.schema, 15))
         bars.return_value.collect.assert_called_with(ANY, "run", "key", "secret")
+
+    def test_backfill_kind_calls_backfill_not_collect(self) -> None:
+        spec = load().calls("hourly")[0].spec
+        spec.kind = "backfill"
+        with patch.dict(os.environ, ENV), patch("src.jobs.Bars") as bars:
+            bars.return_value.backfill.side_effect = [1, 2, 3]
+            detail = BarsJob.run(object(), "run", load(), spec)
+        self.assertEqual(detail, "bars=6")
+        bars.return_value.collect.assert_not_called()
 
 
 class TestJobRun(unittest.TestCase):

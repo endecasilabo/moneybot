@@ -18,12 +18,15 @@ env:
 # Paths are relative to this file. The file lists the columns of the table.
 schemas:
   bar: ./dbt/models/external/bar.yml
+  asset: ./dbt/models/external/asset.yml
 
 # Named symbol groups. A run refers to one as symbols.<name>.
 # Each item is one group: the key is the name, the list is the tickers.
+# A group can also be a path to a JSON file with a "symbols" list, relative to this file.
 symbols:
   - base:
     - SPY
+  - etf: ./etfs.json
 
 # Job templates. They say how to read bars and which BigQuery tables to write.
 # They do not list symbols. The run does that.
@@ -34,6 +37,31 @@ jobs:
     schema: schemas.bar               # Which schema above describes the bars table
     run: ext_run                      # external.ext_run. One row per execution, with its status
     bars: ext_bar                     # external.ext_bar. One row per bar, keyed by symbol and time
+  daily_bar:
+    timeframe: 1Day
+    delay_minutes: 15                 # Same SIP delay as hourly_bar
+    schema: schemas.bar
+    run: ext_run
+    bars: ext_bar                     # Same table as hourly_bar. timeframe tells them apart
+  hourly_backfill:
+    kind: backfill                    # Fills Jan 1 of this year up to the first stored bar. No duplicates
+    timeframe: 1Hour
+    delay_minutes: 15
+    schema: schemas.bar
+    run: ext_run
+    bars: ext_bar
+  daily_backfill:
+    kind: backfill
+    timeframe: 1Day
+    delay_minutes: 15
+    schema: schemas.bar
+    run: ext_run
+    bars: ext_bar
+  asset:
+    kind: asset                       # Writes one row per symbol from the asset endpoint, not bars
+    schema: schemas.asset
+    run: ext_run
+    bars: ext_asset                   # Table name for asset rows, not bars. Appended every run
 
 # Runs. python entrypoint.py hourly executes each job below, in order.
 # symbols lists groups from the symbols section. The job runs once per ticker in those groups.
@@ -43,3 +71,24 @@ runs:
       hourly_bar:
         symbols:
           - symbols.base
+  # Manual: gcloud run jobs execute data --args=etf. Use --task-timeout for a long backfill.
+  etf:
+    jobs:
+      asset:
+        symbols:
+          - symbols.etf
+      hourly_bar:
+        symbols:
+          - symbols.etf
+      daily_bar:
+        symbols:
+          - symbols.etf
+  # Manual: gcloud run jobs execute backfill. The Cloud Run job named backfill runs this.
+  backfill:
+    jobs:
+      hourly_backfill:
+        symbols:
+          - symbols.etf
+      daily_backfill:
+        symbols:
+          - symbols.etf

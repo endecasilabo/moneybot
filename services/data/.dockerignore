@@ -4,6 +4,7 @@
 !entrypoint.py
 !requirements.txt
 !config.yml
+!etfs.json
 !src/
 !src/*.py
 !src/**/*.py

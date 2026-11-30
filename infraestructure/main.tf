@@ -14,6 +14,13 @@ locals {
       # The first run backfills hourly bars since 2016 in one execution.
       timeout = "1800s"
     }
+    backfill = {
+      args = ["backfill"]
+      # Empty cron means no scheduler. Run it by hand: gcloud run jobs execute backfill.
+      cron = ""
+      # Raise this for a bigger backfill. Cloud Run allows up to 86400s.
+      timeout = "3600s"
+    }
   }
   active_jobs = { for name, job in local.jobs : name => job if var.image != "" }
   # Google-managed identities. Each one appears only after its API has been used once.
@@ -108,6 +115,20 @@ locals {
       { name = "volume", type = "NUMERIC", mode = "REQUIRED" },
       { name = "trade_count", type = "INT64" },
       { name = "vwap", type = "NUMERIC" },
+    ]
+    ext_asset = [
+      { name = "id", type = "STRING", mode = "REQUIRED" },
+      { name = "symbol", type = "STRING", mode = "REQUIRED" },
+      { name = "name", type = "STRING" },
+      { name = "exchange", type = "STRING" },
+      { name = "asset_class", type = "STRING" },
+      { name = "status", type = "STRING" },
+      { name = "tradable", type = "BOOL" },
+      { name = "marginable", type = "BOOL" },
+      { name = "shortable", type = "BOOL" },
+      { name = "easy_to_borrow", type = "BOOL" },
+      { name = "fractionable", type = "BOOL" },
+      { name = "checked_at", type = "TIMESTAMP", mode = "REQUIRED" },
     ]
   }
 }
@@ -277,7 +298,7 @@ resource "google_cloud_run_v2_job_iam_member" "invoker" {
 }
 
 resource "google_cloud_scheduler_job" "bot" {
-  for_each    = local.active_jobs
+  for_each    = { for name, job in local.active_jobs : name => job if job.cron != "" }
   name        = each.key
   region      = var.region
   schedule    = each.value.cron

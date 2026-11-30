@@ -154,6 +154,13 @@ class TestLatest(unittest.TestCase):
         self.assertIsNone(self.run_latest([])[0])
         self.assertIsNone(self.run_latest([(None,)])[0])
 
+    def test_earliest_takes_the_min(self) -> None:
+        with patch.object(DB, "query", return_value=[(None,)]) as query:
+            self.assertIsNone(DB.earliest(object(), "ext_bar", "ts"))
+        self.assertEqual(
+            query.call_args.args[1], "SELECT min(ts) AS earliest FROM ext_bar"
+        )
+
     def test_bad_input_is_an_error(self) -> None:
         with self.assertRaisesRegex(RuntimeError, "must be a string"):
             DB.latest(object(), "ext_bar", "ts", {"symbol": 1})

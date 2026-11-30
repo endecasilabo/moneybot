@@ -7,3 +7,4 @@ sources:
     tables:
       - name: ext_run
       - name: ext_bar
+      - name: ext_asset
