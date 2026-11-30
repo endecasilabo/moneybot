@@ -9,7 +9,7 @@ import yaml
 from src.assets import Assets
 from src.bars import Bars
 from src.db import DB
-from src.dbt_job import DbtJob
+from src.dbt import DbtJob
 
 
 class Spec:

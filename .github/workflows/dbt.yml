@@ -1,0 +1,70 @@
+# Manual only. Runs any dbt command against BigQuery from the branch you pick in "Use workflow from".
+# Example command: dbt run --full-refresh --select stg_hourly_bars
+name: 🧱 DBT
+
+on:
+  workflow_dispatch:
+    inputs:
+      command:
+        description: Full dbt command, for example "dbt run --full-refresh --select stg_daily_bars".
+        required: true
+        default: dbt build
+        type: string
+
+# One dbt run at a time. A second run waits so two runs never write the same tables.
+concurrency:
+  group: moneybot-dbt
+  cancel-in-progress: false
+
+jobs:
+  run:
+    name: DBT
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      GCP_PROJECT: ${{ secrets.GCP_PROJECT_ID }}
+      BQ_LOCATION: ${{ vars.BQ_LOCATION || 'US' }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Authenticate to GCP
+        uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v10.3.3
+        with:
+          python-version: "3.12"
+
+      - name: Install dbt
+        run: |
+          uv venv --python 3.12 .venv
+          uv pip install --python .venv/bin/python -r services/data/requirements.txt
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+
+      # Checks before the command: packages, then the BigQuery connection (debug),
+      # then the project itself (parse: models, jinja, refs, no warehouse writes).
+      # A broken branch fails here, before anything runs.
+      - name: Check dbt
+        working-directory: services/data/dbt
+        run: |
+          set -euo pipefail
+          test -n "$GCP_PROJECT"
+          dbt deps
+          dbt debug
+          dbt parse
+
+      # The command comes in through env, never pasted into the script, so it cannot inject shell.
+      # It is split on spaces and run directly, so only a dbt command runs.
+      - name: Run dbt command
+        working-directory: services/data/dbt
+        env:
+          COMMAND: ${{ inputs.command }}
+        run: |
+          set -euo pipefail
+          read -ra args <<< "$COMMAND"
+          test "${args[0]:-}" = "dbt" || { echo "Command must start with dbt"; exit 1; }
+          "${args[@]}"
