@@ -75,6 +75,7 @@ runs:
           - symbols.etf
       dbt_build: {}
   # Scheduled daily run. Cloud Run job data-daily, cron in variables.tf. Daily bars for the etf universe, then dbt build.
+  # Scheduled daily run. Cloud Run job daily, cron in variables.tf. Daily bars for the etf universe.
   daily:
     jobs:
       daily_bar:
@@ -82,6 +83,7 @@ runs:
           - symbols.etf
       dbt_build: {}
   # Manual: gcloud run jobs execute data-hourly --args=etf. Use --task-timeout for a long backfill.
+  # Manual: gcloud run jobs execute data --args=etf. Use --task-timeout for a long backfill.
   etf:
     jobs:
       asset:

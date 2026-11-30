@@ -15,6 +15,7 @@ locals {
       timeout = "1800s"
     }
     data-daily = {
+    daily = {
       args    = ["daily"]
       cron    = var.daily_cron
       timeout = "1800s"
