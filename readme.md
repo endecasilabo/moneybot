@@ -60,7 +60,7 @@ The `data` service ships one image. Two Cloud Run jobs. Two Cloud Scheduler trig
 | Job | Default cron | What it does |
 | --- | --- | --- |
 | `moneybot-snapshot` | `*/15 9-16 * * 1-5` | Reads the account, positions, and open orders. It does not decide and it does not trade |
-| `moneybot-bars` | `35 10-16 * * 1-5` | Stores split-adjusted 1-hour SIP bars for the configured symbol. It does not decide and it does not trade. The first run starts at 2016-01-01. Later runs start after the last stored bar, so a missed run fills the gap |
+| `data` | `35 10-16 * * 1-5` | Stores split-adjusted 1-hour SIP bars for the configured symbol. It does not decide and it does not trade. The first run starts at 2016-01-01. Later runs start after the last stored bar, so a missed run fills the gap |
 
 The crons are Terraform variables.
 
@@ -106,12 +106,12 @@ Create a service account named `moneybot-sa` and download the JSON. Before the f
 
 Terraform state lives in the bucket `PROJECT_ID-moneybot-tfstate`. Alpaca keys live in GitHub Secrets and in Secret Manager. There is no database password.
 
-A merged pull request into `main` runs **Deploy**. Direct pushes to `main` are rejected. An open pull request does not run it. That workflow calls [02_test.yml](.github/workflows/02_test.yml), then [03_infra.yml](.github/workflows/03_infra.yml) with action `infra`, then [04_build.yml](.github/workflows/04_build.yml). Build lists each `services/<service>/Dockerfile` and calls [05_build_service_image.yml](.github/workflows/05_build_service_image.yml) once per service. That workflow has no manual trigger. For each service it hashes `Dockerfile` and `requirements.txt`. If `<service>-bedrock:<sha>` is missing, the runner builds `--target bedrock`. Then it hashes the service directory, `config/`, and `dbt/models/base/`. If `<service>:<sha>` is missing, it builds with `BEDROCK_IMAGE` set to that bedrock URI, so a code change does not reinstall dependencies. Then it moves `<service>:latest` to that image. The apply creates Artifact Registry, the BigQuery dataset and tables, Cloud Build IAM, and the empty Alpaca secrets. On the first deploy it does not create the jobs. Once `collector:latest` exists, that apply passes it as `image`, so the jobs stay (an empty `image` would destroy them). After the image push, Build updates every job that runs that service to the new content tag, because a job pins the image digest when it is created or updated. If that apply fails because the Cloud Build account or the Scheduler agent does not exist yet, re-run the failed Deploy.
+A merged pull request into `main` runs **Deploy**. Direct pushes to `main` are rejected. An open pull request does not run it. That workflow calls [test.yml](.github/workflows/test.yml), then [infra.yml](.github/workflows/infra.yml) with action `infra`, then [build.yml](.github/workflows/build.yml). Build lists each `services/<service>/Dockerfile` and calls [build_service_image.yml](.github/workflows/build_service_image.yml) once per service. That workflow has no manual trigger. For each service it hashes `Dockerfile` and `requirements.txt`. If `<service>-bedrock:<sha>` is missing, the runner builds `--target bedrock`. Then it hashes the service directory, `config/`, and `dbt/models/base/`. If `<service>:<sha>` is missing, it builds with `BEDROCK_IMAGE` set to that bedrock URI, so a code change does not reinstall dependencies. Then it moves `<service>:latest` to that image. The apply creates Artifact Registry, the BigQuery dataset and tables, Cloud Build IAM, and the empty Alpaca secrets. On the first deploy it does not create the jobs. Once `collector:latest` exists, that apply passes it as `image`, so the jobs stay (an empty `image` would destroy them). After the image push, Build updates every job that runs that service to the new content tag, because a job pins the image digest when it is created or updated. If that apply fails because the Cloud Build account or the Scheduler agent does not exist yet, re-run the failed Deploy.
 
 Then, from **Actions → Infra**, in this order:
 
 1. Action `secrets`. Loads the Alpaca keys into Secret Manager.
-2. Action `jobs`. Creates `moneybot-snapshot`, `moneybot-bars`, and their schedulers on `collector:latest`.
+2. Action `jobs`. Creates `moneybot-snapshot`, `data`, and their schedulers on `collector:latest`.
 
 Action `schema` runs dbt against BigQuery. The tables already exist after `infra`. A dbt model must not use the table ids `runs`, `signals`, `orders`, `account_snapshots`, `position_snapshots`, or `base_bar`.
 
@@ -149,7 +149,7 @@ flowchart LR
   build[Docker build on the runner]
   registry[Artifact Registry]
   snapshot["moneybot-snapshot"]
-  bars["moneybot-bars"]
+  bars["data"]
   scheduler[Cloud Scheduler]
   secrets[Secret Manager]
   bq[BigQuery]
@@ -191,4 +191,4 @@ The Cloud Build account and the Scheduler agent do not exist until their APIs ha
 - The GCP project. It already exists.
 - The state bucket. The Infra workflow creates `PROJECT_ID-moneybot-tfstate` before apply.
 - Alpaca secret versions. The Infra workflow action `secrets` adds them.
-- The container image. [05_build_service_image.yml](.github/workflows/05_build_service_image.yml) builds it on the GitHub runner, from the repo root. A new service adds `services/<service>/Dockerfile` and its `.dockerignore`. [04_build.yml](.github/workflows/04_build.yml) calls Build image once per such directory.
+- The container image. [build_service_image.yml](.github/workflows/build_service_image.yml) builds it on the GitHub runner, from the repo root. A new service adds `services/<service>/Dockerfile` and its `.dockerignore`. [build.yml](.github/workflows/build.yml) calls Build image once per such directory.

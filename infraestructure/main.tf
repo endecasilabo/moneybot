@@ -8,7 +8,7 @@ data "google_project" "this" {}
 locals {
   # One entry per Cloud Run job. args is the moneybot subcommand.
   jobs = {
-    bars = {
+    data = {
       args = ["hourly"]
       cron = var.bars_cron
       # The first run backfills hourly bars since 2016 in one execution.
@@ -204,7 +204,7 @@ resource "google_service_account_iam_member" "scheduler_token_creator" {
 
 resource "google_cloud_run_v2_job" "bot" {
   for_each = local.active_jobs
-  name     = "moneybot-${each.key}"
+  name     = each.key
   location = var.region
 
   template {
@@ -278,7 +278,7 @@ resource "google_cloud_run_v2_job_iam_member" "invoker" {
 
 resource "google_cloud_scheduler_job" "bot" {
   for_each    = local.active_jobs
-  name        = "moneybot-${each.key}"
+  name        = each.key
   region      = var.region
   schedule    = each.value.cron
   time_zone   = "America/New_York"

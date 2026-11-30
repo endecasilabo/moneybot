@@ -1,5 +1,5 @@
 # Unit tests and the GitHub secret check. Deploy calls this when a release is published.
-name: Test
+name: 🧪 Test
 
 on:
   workflow_call:
