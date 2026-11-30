@@ -1,9 +1,8 @@
 # Deploy calls this. One 05 run per services/*/Dockerfile.
-name: Build
+name: 🐳 Build
 
 on:
   workflow_call:
-  workflow_dispatch:
 
 jobs:
   list:
@@ -33,7 +32,7 @@ jobs:
     strategy:
       matrix:
         service: ${{ fromJson(needs.list.outputs.services) }}
-    uses: ./.github/workflows/0401_build_service_image.yml
+    uses: ./.github/workflows/build_service_image.yml
     secrets: inherit
     with:
       service: ${{ matrix.service }}

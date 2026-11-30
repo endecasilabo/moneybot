@@ -1,0 +1,56 @@
+# Runs tests, then infra, then the image build when a GitHub release is published.
+# The run uses the tagged commit, so the release is what gets deployed, not the head of main.
+name: Deploy
+
+on:
+  release:
+    types: [published]
+
+jobs:
+  test:
+    name: Test
+    permissions:
+      contents: read
+    uses: ./.github/workflows/test.yml
+    secrets: inherit
+
+  infra:
+    name: Infra
+    needs: test
+    permissions:
+      contents: read
+    uses: ./.github/workflows/infra.yml
+    with:
+      action: infra
+    secrets: inherit
+
+  # Copies the GitHub Alpaca secrets into Secret Manager. Each run adds a new secret version.
+  secrets:
+    name: Alpaca secrets
+    needs: infra
+    permissions:
+      contents: read
+    uses: ./.github/workflows/infra.yml
+    with:
+      action: secrets
+    secrets: inherit
+
+  build:
+    name: Build
+    needs: [infra, secrets]
+    permissions:
+      contents: read
+    uses: ./.github/workflows/build.yml
+    secrets: inherit
+
+  # Runs after build so data:latest exists. Creates the Cloud Run jobs and schedulers
+  # that the infra step skips on a first release.
+  jobs:
+    name: Jobs
+    needs: build
+    permissions:
+      contents: read
+    uses: ./.github/workflows/infra.yml
+    with:
+      action: jobs
+    secrets: inherit

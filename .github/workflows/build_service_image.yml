@@ -1,4 +1,4 @@
-name: Build Service Image
+name: 📦 Build Service Image
 
 on:
   workflow_call:
@@ -88,6 +88,18 @@ jobs:
             docker push "$image_uri"
           fi
           gcloud artifacts docker tags add "$image_uri" "$latest_uri" --quiet
+
+          # Fail here, before any job is repointed, if the registry does not hold what we just built.
+          # describe exits non-zero for a missing image, and set -e stops the step.
+          digest() {
+            gcloud artifacts docker images describe "$1" --project "$PROJECT_ID" --format='value(image_summary.digest)'
+          }
+          bedrock_digest="$(digest "$bedrock_uri")"
+          image_digest="$(digest "$image_uri")"
+          latest_digest="$(digest "$latest_uri")"
+          test -n "$bedrock_digest" && test -n "$image_digest" || { echo "image missing from registry"; exit 1; }
+          test "$image_digest" = "$latest_digest" || { echo "latest ${latest_digest} is not ${image_digest}"; exit 1; }
+          echo "verified ${image_uri} (${image_digest}), latest points at it"
 
           # A job pins the digest when it is created or updated, so moving :latest is not enough.
           # The update uses the content tag, so the image string always changes. The next infra

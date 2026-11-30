@@ -1,5 +1,5 @@
-# Unit tests and the GitHub secret check. Deploy calls this when a PR merges into main.
-name: Test
+# Unit tests and the GitHub secret check. Deploy calls this when a release is published.
+name: 🧪 Test
 
 on:
   workflow_call:

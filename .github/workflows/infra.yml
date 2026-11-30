@@ -1,5 +1,5 @@
-# Infrastructure and secret operations. Deploy calls action infra before the image build.
-name: Infra
+# Infrastructure and secret operations. Deploy calls action infra, then secrets, before the image build.
+name: 🏗️ Infra
 
 on:
   workflow_call:
@@ -8,21 +8,6 @@ on:
         description: infra, schema, secrets, or jobs.
         required: true
         type: string
-  workflow_dispatch:
-    inputs:
-      action:
-        description: >-
-          infra: create GCP resources (no jobs).
-          schema: run dbt against BigQuery. Tables already exist after infra.
-          secrets: load Alpaca keys into Secret Manager.
-          jobs: create or update Cloud Run jobs and schedulers.
-        required: true
-        type: choice
-        options:
-          - infra
-          - schema
-          - secrets
-          - jobs
 
 # One infra run at a time. Never cancel a run mid-apply.
 concurrency:
