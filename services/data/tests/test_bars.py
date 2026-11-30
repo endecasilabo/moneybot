@@ -7,6 +7,7 @@ from uuid import UUID
 import unittest
 
 from alpaca.data.enums import Adjustment, DataFeed
+from alpaca.data.timeframe import TimeFrame
 
 from src.bars import Bars
 
@@ -120,6 +121,63 @@ class TestRow(unittest.TestCase):
     def test_each_row_gets_its_own_id(self) -> None:
         b = make()
         self.assertNotEqual(b.row(bar())[0], b.row(bar())[0])
+
+
+class TestBackfill(unittest.TestCase):
+    def backfill(self, first: datetime | None) -> tuple:
+        client = MagicMock()
+        client.get_stock_bars.return_value = SimpleNamespace(data={"SPY": [bar(14)]})
+        with (
+            patch("src.bars.StockHistoricalDataClient", return_value=client) as ctor,
+            patch("src.bars.DB.earliest", return_value=first),
+            patch("src.bars.DB.insert") as insert,
+        ):
+            count = make().backfill(object(), "run", "key", "secret")
+        return count, ctor, client, insert
+
+    def test_with_no_stored_bars_it_fills_jan_1_to_now_minus_the_delay(self) -> None:
+        before = datetime.now(UTC)
+        count, _, client, _ = self.backfill(None)
+        request = client.get_stock_bars.call_args.args[0]
+        self.assertEqual(count, 1)
+        self.assertEqual(request.start, datetime(before.year, 1, 1))
+        wanted = before.replace(tzinfo=None) - timedelta(minutes=15)
+        self.assertLess(abs(request.end - wanted), timedelta(seconds=5))
+
+    def test_it_stops_just_before_the_first_stored_bar(self) -> None:
+        jan1 = datetime(datetime.now(UTC).year, 1, 1, tzinfo=UTC)
+        first = jan1 + (datetime.now(UTC) - jan1) / 2
+        _, _, client, _ = self.backfill(first)
+        request = client.get_stock_bars.call_args.args[0]
+        self.assertEqual(
+            request.end, first.replace(tzinfo=None) - timedelta(microseconds=1)
+        )
+
+    def test_first_stored_bar_before_jan_1_makes_no_request(self) -> None:
+        first = datetime(datetime.now(UTC).year - 1, 6, 1, tzinfo=UTC)
+        count, ctor, _, insert = self.backfill(first)
+        self.assertEqual(count, 0)
+        ctor.assert_not_called()
+        insert.assert_not_called()
+
+
+class TestTimeframes(unittest.TestCase):
+    def test_1day_is_requested_as_daily_bars(self) -> None:
+        client = MagicMock()
+        client.get_stock_bars.return_value = SimpleNamespace(data={"SPY": []})
+        bars = Bars("SPY", "sip", "ext_bar", "1Day", str(SCHEMA), 15)
+        with (
+            patch("src.bars.StockHistoricalDataClient", return_value=client),
+            patch("src.bars.DB.latest", return_value=None),
+            patch("src.bars.DB.insert"),
+        ):
+            bars.collect(object(), "run", "key", "secret")
+        request = client.get_stock_bars.call_args.args[0]
+        self.assertEqual(str(request.timeframe), str(TimeFrame.Day))
+
+    def test_other_timeframes_are_refused(self) -> None:
+        with self.assertRaisesRegex(RuntimeError, "timeframe must be one of"):
+            Bars("SPY", "sip", "ext_bar", "5Min", str(SCHEMA), 15)
 
 
 class TestCollect(unittest.TestCase):

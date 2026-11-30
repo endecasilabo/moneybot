@@ -1,12 +1,44 @@
 from pathlib import Path
+from unittest.mock import patch
+import os
 import unittest
 
 import yaml
+
+from src.jobs import Config
 
 ROOT = Path(__file__).resolve().parents[3]
 
 
 class TestConfig(unittest.TestCase):
+    def test_etf_run_loads_the_universe_file(self) -> None:
+        path = ROOT / "services/data/config.yml"
+        with patch.dict(os.environ, {"BOT_CONFIG": str(path)}):
+            calls = Config.load().calls("etf")
+        kinds = {call.spec.name: call.spec.kind for call in calls}
+        self.assertEqual(
+            kinds, {"asset": "asset", "hourly_bar": "bars", "daily_bar": "bars"}
+        )
+        symbols = calls[0].spec.symbols
+        self.assertEqual(len(symbols), 76)
+        self.assertEqual(symbols[:3], ["VOO", "IVV", "SPY"])
+
+    def test_backfill_run_fills_both_timeframes_for_the_universe(self) -> None:
+        path = ROOT / "services/data/config.yml"
+        with patch.dict(os.environ, {"BOT_CONFIG": str(path)}):
+            calls = Config.load().calls("backfill")
+        found = {
+            call.spec.name: (call.spec.kind, call.spec.timeframe) for call in calls
+        }
+        self.assertEqual(
+            found,
+            {
+                "hourly_backfill": ("backfill", "1Hour"),
+                "daily_backfill": ("backfill", "1Day"),
+            },
+        )
+        self.assertEqual(len(calls[0].spec.symbols), 76)
+
     def test_env_names_are_in_environment(self) -> None:
         config = yaml.safe_load((ROOT / "services/data/config.yml").read_text())
         catalog = yaml.safe_load((ROOT / "environment.yml").read_text())
@@ -21,7 +53,7 @@ class TestConfig(unittest.TestCase):
         self.assertEqual(missing, [])
         self.assertEqual(config["env"]["feed"], "sip")
         self.assertEqual(config["env"]["mode"], "live")
-        self.assertEqual(config["symbols"], [{"base": ["SPY"]}])
+        self.assertEqual(config["symbols"], [{"base": ["SPY"]}, {"etf": "./etfs.json"}])
         job = config["jobs"]["hourly_bar"]
         self.assertEqual(job["bars"], "ext_bar")
         self.assertEqual(job["schema"], "schemas.bar")

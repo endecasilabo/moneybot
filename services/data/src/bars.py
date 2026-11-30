@@ -20,6 +20,7 @@ class Bars:
     """
 
     timestamp_column: str = "ts"
+    _FRAMES = {"1Hour": TimeFrame.Hour, "1Day": TimeFrame.Day}
 
     def __init__(
         self,
@@ -33,6 +34,8 @@ class Bars:
         """Refuse any feed but sip, then load the column list from the schema file."""
         if feed != "sip":
             raise RuntimeError("feed must be sip")
+        if timeframe not in self._FRAMES:
+            raise RuntimeError(f"timeframe must be one of {sorted(self._FRAMES)}")
         self.symbol = symbol
         self.feed = feed
         self.table = table
@@ -56,20 +59,44 @@ class Bars:
         """
         del run_id
         start = self.cursor(
-            DB.latest(
-                client,
-                self.table,
-                self.timestamp_column,
-                {
-                    "symbol": self.symbol,
-                    "feed": self.feed,
-                    "timeframe": self.timeframe,
-                },
-            ),
+            DB.latest(client, self.table, self.timestamp_column, self.where()),
         )
-        end = datetime.now(UTC) - self.delay
+        return self.fetch(client, key, secret, start, datetime.now(UTC) - self.delay)
+
+    def backfill(
+        self,
+        client: Client,
+        run_id: str,
+        key: str,
+        secret: str,
+    ) -> int:
+        """Fetch Jan 1 of this year up to just before the first stored bar. Never rewrites a stored bar.
+
+        With no stored bars the range runs to now minus the delay. run_id is not used yet.
+        """
+        del run_id
+        now = datetime.now(UTC)
+        end = now - self.delay
+        first = DB.earliest(client, self.table, self.timestamp_column, self.where())
+        if first is not None:
+            end = min(end, DB.aware(first) - timedelta(microseconds=1))
+        return self.fetch(
+            client, key, secret, datetime(now.year, 1, 1, tzinfo=UTC), end
+        )
+
+    def fetch(
+        self,
+        client: Client,
+        key: str,
+        secret: str,
+        start: datetime,
+        end: datetime,
+    ) -> int:
+        """Request bars from start to end, write them, and return the row count.
+
+        An empty range makes no request. Alpaca refuses a start that is not before the end.
+        """
         if start >= end:
-            # Last stored bar is inside the delay window. Alpaca refuses that range.
             return 0
         data = StockHistoricalDataClient(
             key,
@@ -77,9 +104,7 @@ class Bars:
         )
         request = StockBarsRequest(
             symbol_or_symbols=self.symbol,
-            # ponytail: only 1Hour is fetched. self.timeframe is a label stored in each row, not parsed.
-            # Upgrade path: map the label to a TimeFrame before adding another size.
-            timeframe=TimeFrame.Hour,
+            timeframe=self._FRAMES[self.timeframe],
             start=start,
             end=end,
             limit=None,
@@ -102,6 +127,14 @@ class Bars:
             rows,
         )
         return len(rows)
+
+    def where(self) -> dict[str, str]:
+        """Filter that picks this symbol, feed, and timeframe in the bars table."""
+        return {
+            "symbol": self.symbol,
+            "feed": self.feed,
+            "timeframe": self.timeframe,
+        }
 
     def cursor(
         self,

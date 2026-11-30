@@ -23,6 +23,7 @@ class DB:
         "timestamp": "TIMESTAMP",
         "numeric": "NUMERIC",
         "integer": "INT64",
+        "boolean": "BOOL",
     }
 
     @staticmethod
@@ -191,8 +192,32 @@ class DB:
 
         Returns None when no row matches. Values are query parameters, names go through ident().
         """
+        return DB._bound(client, table, column, where, "max")
+
+    @staticmethod
+    def earliest(
+        client: bigquery.Client,
+        table: str,
+        column: str,
+        where: dict[str, Any] | None = None,
+    ) -> datetime | None:
+        """Min of one column. Same filters and None rule as latest."""
+        return DB._bound(client, table, column, where, "min")
+
+    @staticmethod
+    def _bound(
+        client: bigquery.Client,
+        table: str,
+        column: str,
+        where: dict[str, Any] | None,
+        func: str,
+    ) -> datetime | None:
+        """Shared body of latest and earliest. func picks the SQL aggregate and the column alias."""
+        alias = {"max": "latest", "min": "earliest"}[func]
         filters = where or {}
-        statement = f"SELECT max({DB.ident(column)}) AS latest FROM {DB.ident(table)}"
+        statement = (
+            f"SELECT {func}({DB.ident(column)}) AS {alias} FROM {DB.ident(table)}"
+        )
         params: list[bigquery.ScalarQueryParameter] = []
         if filters:
             parts: list[str] = []

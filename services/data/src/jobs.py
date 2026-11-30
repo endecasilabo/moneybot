@@ -1,11 +1,13 @@
 from pathlib import Path
 from typing import Any
+import json
 import sys
 import os
 
 from google.cloud.bigquery import Client
 import yaml
 
+from src.assets import Assets
 from src.bars import Bars
 from src.db import DB
 
@@ -13,7 +15,8 @@ from src.db import DB
 class Spec:
     """One job from config.yml, with its symbols filled in by the run that uses it."""
 
-    _FIELDS = ("timeframe", "schema", "run", "bars")
+    _FIELDS = ("schema", "run", "bars")
+    _KINDS = ("bars", "backfill", "asset")
 
     def __init__(
         self,
@@ -26,6 +29,7 @@ class Spec:
         run: str,
         bars: str,
         delay_minutes: int,
+        kind: str,
     ) -> None:
         self.name = name
         self.timeframe = timeframe
@@ -36,6 +40,7 @@ class Spec:
         self.run = run
         self.bars = bars
         self.delay_minutes = delay_minutes
+        self.kind = kind
 
     def with_symbols(self, symbols: list[str]) -> "Spec":
         """Copy of this spec for a given symbol list. A job template is shared by many runs."""
@@ -49,6 +54,7 @@ class Spec:
             self.run,
             self.bars,
             self.delay_minutes,
+            self.kind,
         )
 
     def guard(self) -> None:
@@ -101,7 +107,7 @@ class Config:
         schemas = raw.get("schemas")
         if not isinstance(schemas, dict) or not schemas:
             raise SystemExit("schemas must be a mapping")
-        groups = cls._groups(raw.get("symbols"))
+        groups = cls._groups(raw.get("symbols"), path.parent)
         jobs = raw.get("jobs")
         if not isinstance(jobs, dict) or not jobs:
             raise SystemExit("jobs must be a mapping")
@@ -144,8 +150,11 @@ class Config:
         return value[len(prefix) :]
 
     @staticmethod
-    def _groups(section: Any) -> dict[str, list[str]]:
-        """Named symbol lists. Accepts {name: [..]} or [{name: [..]}]. Tickers are upper-cased."""
+    def _groups(section: Any, base: Path) -> dict[str, list[str]]:
+        """Named symbol lists. Accepts {name: [..]} or [{name: [..]}]. Tickers are upper-cased.
+
+        A group can also be a path to a JSON file with a symbols list, relative to base (the config folder).
+        """
         items: list[tuple[Any, Any]] = []
         if isinstance(section, dict):
             items = list(section.items())
@@ -160,6 +169,8 @@ class Config:
         for name, symbols in items:
             if not isinstance(name, str) or not name.strip():
                 raise SystemExit("symbol group name must be a string")
+            if isinstance(symbols, str):
+                symbols = Config._symbols_file(base / symbols, name)
             if not isinstance(symbols, list) or not symbols:
                 raise SystemExit(f"symbols.{name} must be a list")
             cleaned: list[str] = []
@@ -171,6 +182,14 @@ class Config:
         if not groups:
             raise SystemExit("symbols must name at least one group")
         return groups
+
+    @staticmethod
+    def _symbols_file(path: Path, name: str) -> list[Any]:
+        """Read the symbols list from a JSON file. Stops the process when the file has no list."""
+        data = json.loads(path.read_text())
+        if not isinstance(data, dict) or not isinstance(data.get("symbols"), list):
+            raise SystemExit(f"symbols.{name} file must have a symbols list: {path}")
+        return data["symbols"]
 
     @staticmethod
     def _resolve(groups: dict[str, list[str]], refs: Any, where: str) -> list[str]:
@@ -228,8 +247,14 @@ class Config:
             raise SystemExit("job name must be a string")
         if not isinstance(body, dict):
             raise SystemExit(f"{name} must be a mapping")
-        fields = cls._strings(body, name, Spec._FIELDS)
-        delay = body.get("delay_minutes")
+        kind = body.get("kind", "bars")
+        if kind not in Spec._KINDS:
+            raise SystemExit(f"{name}.kind must be one of {list(Spec._KINDS)}")
+        keys = Spec._FIELDS + (() if kind == "asset" else ("timeframe",))
+        fields = cls._strings(body, name, keys)
+        fields.setdefault("timeframe", "")
+        # Asset jobs do not fetch bars, so they have no delay. Bar jobs must set one.
+        delay = body.get("delay_minutes", 0 if kind == "asset" else None)
         if not isinstance(delay, int) or isinstance(delay, bool) or delay < 0:
             raise SystemExit(f"{name}.delay_minutes must be a whole number >= 0")
         ref = fields["schema"]
@@ -250,6 +275,7 @@ class Config:
             mode=fixed["mode"],
             symbols=[],
             delay_minutes=delay,
+            kind=kind,
             **fields,
         )
 
@@ -279,7 +305,10 @@ class Job:
         with DB.connect(cfg.env) as client:
             run_id = DB.start_run(client, spec.name, spec.run)
             try:
-                detail = BarsJob.run(client, run_id, cfg, spec)
+                if spec.kind == "asset":
+                    detail = AssetJob.run(client, cfg, spec)
+                else:
+                    detail = BarsJob.run(client, run_id, cfg, spec)
             except Exception as exc:
                 DB.finish_run(client, run_id, "error", str(exc), spec.run)
                 print(f"{name} {spec.name} status=error detail={exc}", file=sys.stderr)
@@ -288,8 +317,22 @@ class Job:
             print(f"{name} {spec.name} status=ok detail={detail}")
 
 
+class AssetJob:
+    """The asset job: one ext_asset row per symbol of the spec, from Alpaca's asset endpoint."""
+
+    @staticmethod
+    def run(client: Client, cfg: Config, spec: Spec) -> str:
+        """Write one row per symbol and return 'assets=<rows>'. Alpaca keys come from the env."""
+        key = DB.require_env(cfg.env["alpaca_key"])
+        secret = DB.require_env(cfg.env["alpaca_secret"])
+        count = 0
+        for symbol in spec.symbols:
+            count += Assets(symbol, spec.bars, spec.schema).collect(client, key, secret)
+        return f"assets={count}"
+
+
 class BarsJob:
-    """The hourly bar job: collects bars for every symbol of the spec."""
+    """The bar job: collects bars for every symbol of the spec."""
 
     @staticmethod
     def run(client: Client, run_id: str, cfg: Config, spec: Spec) -> str:
@@ -298,12 +341,15 @@ class BarsJob:
         secret = DB.require_env(cfg.env["alpaca_secret"])
         count = 0
         for symbol in spec.symbols:
-            count += Bars(
+            bars = Bars(
                 symbol,
                 spec.feed,
                 spec.bars,
                 spec.timeframe,
                 spec.schema,
                 spec.delay_minutes,
-            ).collect(client, run_id, key, secret)
+            )
+            # A backfill job fills the start of the year. Any other bar job continues after the last bar.
+            fetch = bars.backfill if spec.kind == "backfill" else bars.collect
+            count += fetch(client, run_id, key, secret)
         return f"bars={count}"

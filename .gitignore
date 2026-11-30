@@ -31,6 +31,7 @@
 !services/**/entrypoint.py
 !services/**/requirements.txt
 !services/**/config.yml
+!services/**/etfs.json
 !services/**/src/
 !services/**/src/*.py
 !services/**/src/**/*.py

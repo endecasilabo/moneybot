@@ -1,0 +1,44 @@
+version: 2
+
+models:
+  - name: ext_asset
+    description: >
+      One row per symbol per job run: Alpaca asset details as of checked_at.
+      Flags such as fractionable can change over time, so every run appends a new row.
+    columns:
+      - name: id
+        description: Unique identifier for the row.
+        data_type: uuid
+      - name: symbol
+        description: Ticker symbol.
+        data_type: string
+      - name: name
+        description: Full name of the asset.
+        data_type: string
+      - name: exchange
+        description: Exchange where the asset is listed.
+        data_type: string
+      - name: asset_class
+        description: Asset class, for example us_equity.
+        data_type: string
+      - name: status
+        description: Asset status, for example active.
+        data_type: string
+      - name: tradable
+        description: Whether the asset can be traded.
+        data_type: boolean
+      - name: marginable
+        description: Whether the asset can be bought on margin.
+        data_type: boolean
+      - name: shortable
+        description: Whether the asset can be sold short.
+        data_type: boolean
+      - name: easy_to_borrow
+        description: Whether the asset is easy to borrow for short sales.
+        data_type: boolean
+      - name: fractionable
+        description: Whether the asset can be traded in fractional shares.
+        data_type: boolean
+      - name: checked_at
+        description: When the row was read from Alpaca, in UTC.
+        data_type: timestamp
