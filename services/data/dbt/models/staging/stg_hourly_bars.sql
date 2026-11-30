@@ -44,14 +44,7 @@ select
     volume,
     trade_count,
     vwap,
-    dbt_utils.generate_surrogate_key(
-        [
-            'symbol',
-            'feed',
-            'timeframe',
-            'ts'
-        ]
-    ) as id
+    to_hex(md5(concat(symbol, '|', feed, '|', timeframe, '|', cast(ts as string)))) as id
 from bar
 {% if is_incremental() %}
     where ts > (

@@ -20,7 +20,7 @@ class TestDbtJob(unittest.TestCase):
             with patch.object(dbt_job, "dbtRunner") as runner:
                 runner.return_value.invoke.side_effect = invoke
                 self.assertEqual(dbt_job.DbtJob.run(project), "dbt=ok")
-        self.assertEqual(calls, ["deps", "build"])
+        self.assertEqual(calls, ["build"])
         self.assertTrue((dbt_job.WORK / "dbt_project.yml").is_file())
 
 
