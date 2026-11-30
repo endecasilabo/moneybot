@@ -7,6 +7,12 @@ max_line_length = 100
 
 [sqlfluff:templater:jinja]
 apply_dbt_builtins = true
+# Stub for dbt_utils so the models lint without the dbt compiler.
+library_path = .pre-commit/sqlfluff_libs
+
+[sqlfluff:templater:jinja:context]
+# dbt sets invocation_id at run time. The linter needs any value.
+invocation_id = lint
 
 [sqlfluff:rules:capitalisation.keywords]
 capitalisation_policy = lower

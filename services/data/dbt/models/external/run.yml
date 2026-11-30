@@ -1,0 +1,26 @@
+version: 2
+
+models:
+  - name: ext_run
+    description: >
+      One row per job execution.
+      The job inserts a running row when it starts, then updates it with the final status.
+    columns:
+      - name: id
+        description: Unique identifier for the run.
+        data_type: uuid
+      - name: job
+        description: Name of the job from config.yml that ran, for example hourly_bar.
+        data_type: string
+      - name: status
+        description: Run status. running while it works, then ok or error.
+        data_type: string
+      - name: detail
+        description: Result text, for example bars=120, or the error message. Empty while running.
+        data_type: string
+      - name: started_at
+        description: When the run started, in UTC.
+        data_type: timestamp
+      - name: finished_at
+        description: When the run finished, in UTC. Empty while running.
+        data_type: timestamp

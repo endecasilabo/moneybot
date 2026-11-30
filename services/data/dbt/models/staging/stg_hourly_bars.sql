@@ -3,6 +3,7 @@
         materialized='incremental',
         incremental_strategy='merge',
         unique_key=['id'],
+        on_schema_change='append_new_columns',
         partition_by={
             'field': 'ts',
             'data_type': 'timestamp',
@@ -31,9 +32,16 @@ with bar as (
     where timeframe = '1Hour'
 )
 
--- The lint jinja templater cannot resolve dbt_utils; dbt renders the macro.
 select
-    {{ dbt_utils.generate_surrogate_key(['symbol', 'feed', 'timeframe', 'ts']) }} as id, -- noqa: TMP, PRS, LT02, LT05, ST06
+    '{{ invocation_id }}' as invocation_id,
+    {{
+        dbt_utils.generate_surrogate_key([
+            'symbol',
+            'feed',
+            'timeframe',
+            'ts'
+        ])
+    }} as id,
     bar_id,
     symbol,
     feed,

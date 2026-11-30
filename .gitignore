@@ -16,6 +16,8 @@
 !.pre-commit/config.yaml
 !.pre-commit/black.toml
 !.pre-commit/.sqlfluff
+!.pre-commit/sqlfluff_libs/
+!.pre-commit/sqlfluff_libs/*.py
 
 # github
 !.github/CODEOWNERS
@@ -31,13 +33,13 @@
 !services/**/entrypoint.py
 !services/**/requirements.txt
 !services/**/config.yml
-!services/**/assets/etfs.txt
+!services/**/assets/*.txt
 !services/**/src/
 !services/**/src/*.py
 !services/**/src/**/*.py
 !services/**/tests/
 !services/**/tests/*.py
-!services/**/dbt/
+!services/data/dbt/
 !services/data/dbt/dbt_project.yml
 !services/data/dbt/profiles.yml
 !services/data/dbt/packages.yml

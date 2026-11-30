@@ -26,7 +26,7 @@ jobs:
 
   # Copies the GitHub Alpaca secrets into Secret Manager. Each run adds a new secret version.
   secrets:
-    name: Alpaca secrets
+    name: Secrets
     needs: infra
     permissions:
       contents: read

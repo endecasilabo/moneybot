@@ -8,12 +8,13 @@ data "google_project" "this" {}
 locals {
   # One entry per Cloud Run job. args is the moneybot subcommand.
   jobs = {
-    data = {
+    data-hourly = {
       args = ["hourly"]
       cron = var.bars_cron
       # The first run backfills hourly bars since 2016 in one execution.
       timeout = "1800s"
     }
+    data-daily = {
     daily = {
       args    = ["daily"]
       cron    = var.daily_cron
