@@ -14,6 +14,11 @@ locals {
       # The first run backfills hourly bars since 2016 in one execution.
       timeout = "1800s"
     }
+    daily = {
+      args    = ["daily"]
+      cron    = var.daily_cron
+      timeout = "1800s"
+    }
     backfill = {
       args = ["backfill"]
       # Empty cron means no scheduler. Run it by hand: gcloud run jobs execute backfill.
@@ -93,6 +98,8 @@ resource "google_artifact_registry_repository" "bot" {
 
 locals {
   layers = toset(["external", "staging", "intermediate", "mart"])
+  # Day partition column per external table. Bars by bar time, assets and runs by when they were written.
+  partition_field = { ext_run = "started_at", ext_bar = "ts", ext_asset = "checked_at" }
   tables = {
     ext_run = [
       { name = "id", type = "STRING", mode = "REQUIRED" },
@@ -146,6 +153,10 @@ resource "google_bigquery_table" "external" {
   table_id            = each.key
   deletion_protection = true
   schema              = jsonencode(each.value)
+  time_partitioning {
+    type  = "DAY"
+    field = local.partition_field[each.key]
+  }
 }
 
 # Empty shells. The Infra workflow action secrets writes the Alpaca versions. Terraform does not.
