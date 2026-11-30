@@ -40,6 +40,15 @@ class TestConfig(unittest.TestCase):
         )
         self.assertEqual(len(calls[0].spec.symbols), 76)
 
+    def test_hourly_run_builds_dbt_only_after_the_bars(self) -> None:
+        path = ROOT / "services/data/config.yml"
+        with patch.dict(os.environ, {"BOT_CONFIG": str(path)}):
+            calls = Config.load().calls("hourly")
+        self.assertEqual(
+            [(call.spec.name, call.spec.kind) for call in calls],
+            [("hourly_bar", "bars"), ("dbt_build", "dbt")],
+        )
+
     def test_dbt_run_has_one_job_and_no_symbols(self) -> None:
         path = ROOT / "services/data/config.yml"
         with patch.dict(os.environ, {"BOT_CONFIG": str(path)}):

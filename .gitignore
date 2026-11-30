@@ -38,17 +38,16 @@
 !services/**/tests/
 !services/**/tests/*.py
 !services/**/dbt/
-!services/**/dbt/dbt_project.yml
-!services/**/dbt/profiles.yml
-!services/**/dbt/packages.yml
-!services/**/dbt/models/
-!services/**/dbt/models/**/*.sql
-!services/**/dbt/models/**/*.yml
-!services/**/dbt/macros/
-!services/**/dbt/macros/*.sql
+!services/data/dbt/dbt_project.yml
+!services/data/dbt/profiles.yml
+!services/data/dbt/packages.yml
+!services/data/dbt/models/
+!services/data/dbt/models/**/*.sql
+!services/data/dbt/models/**/*.yml
+!services/data/dbt/macros/
+!services/data/dbt/macros/*.sql
 
 # infraestructure
 !infraestructure/*.tf
-!infraestructure/pipeline.yaml
 !infraestructure/readme.md
 
