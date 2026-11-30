@@ -30,6 +30,7 @@ symbols:
 jobs:
   hourly_bar:
     timeframe: 1Hour                  # Bar size requested from Alpaca
+    delay_minutes: 15                 # Newest bar requested is now minus this. Free Alpaca plan needs >= 15 for SIP.
     schema: schemas.bar               # Which schema above describes the bars table
     run: ext_run                      # external.ext_run. One row per execution, with its status
     bars: ext_bar                     # external.ext_bar. One row per bar, keyed by symbol and time

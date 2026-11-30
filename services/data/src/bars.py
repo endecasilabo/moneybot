@@ -28,6 +28,7 @@ class Bars:
         table: str,
         timeframe: str,
         schema: str,
+        delay_minutes: int,
     ) -> None:
         """Refuse any feed but sip, then load the column list from the schema file."""
         if feed != "sip":
@@ -37,6 +38,7 @@ class Bars:
         self.table = table
         self.timeframe = timeframe
         self.schema = schema
+        self.delay = timedelta(minutes=delay_minutes)
         self.columns = DB.parse_schema(
             schema,
         )
@@ -53,6 +55,22 @@ class Bars:
         run_id is not used yet. The signature matches the job runner.
         """
         del run_id
+        start = self.cursor(
+            DB.latest(
+                client,
+                self.table,
+                self.timestamp_column,
+                {
+                    "symbol": self.symbol,
+                    "feed": self.feed,
+                    "timeframe": self.timeframe,
+                },
+            ),
+        )
+        end = datetime.now(UTC) - self.delay
+        if start >= end:
+            # Last stored bar is inside the delay window. Alpaca refuses that range.
+            return 0
         data = StockHistoricalDataClient(
             key,
             secret,
@@ -62,19 +80,8 @@ class Bars:
             # ponytail: only 1Hour is fetched. self.timeframe is a label stored in each row, not parsed.
             # Upgrade path: map the label to a TimeFrame before adding another size.
             timeframe=TimeFrame.Hour,
-            start=self.cursor(
-                DB.latest(
-                    client,
-                    self.table,
-                    self.timestamp_column,
-                    {
-                        "symbol": self.symbol,
-                        "feed": self.feed,
-                        "timeframe": self.timeframe,
-                    },
-                ),
-            ),
-            end=datetime.now(UTC),
+            start=start,
+            end=end,
             limit=None,
             adjustment=Adjustment.SPLIT,
             feed=DataFeed.SIP,

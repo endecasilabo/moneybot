@@ -28,14 +28,14 @@ def bar(hour: int = 14) -> SimpleNamespace:
 
 
 def make() -> Bars:
-    return Bars("SPY", "sip", "ext_bar", "1Hour", str(SCHEMA))
+    return Bars("SPY", "sip", "ext_bar", "1Hour", str(SCHEMA), 15)
 
 
 class TestInit(unittest.TestCase):
     def test_only_sip_is_allowed(self) -> None:
         for feed in ("iex", "", "SIP"):
             with self.assertRaisesRegex(RuntimeError, "feed must be sip"):
-                Bars("SPY", feed, "ext_bar", "1Hour", str(SCHEMA))
+                Bars("SPY", feed, "ext_bar", "1Hour", str(SCHEMA), 15)
 
     def test_columns_come_from_the_schema_file(self) -> None:
         names = [column["name"] for column in make().columns]
@@ -149,6 +149,14 @@ class TestCollect(unittest.TestCase):
         last = datetime(2026, 11, 27, 14, tzinfo=UTC)
         _, _, request, _ = self.collect([bar()], last)
         self.assertEqual(request.start, datetime(2026, 11, 27, 14, 0, 0, 1))
+
+    def test_last_bar_inside_the_delay_window_skips_the_request(self) -> None:
+        with (
+            patch("src.bars.DB.latest", return_value=datetime.now(UTC)),
+            patch("src.bars.StockHistoricalDataClient") as ctor,
+        ):
+            self.assertEqual(make().collect(object(), "run", "key", "secret"), 0)
+        ctor.return_value.get_stock_bars.assert_not_called()
 
     def test_no_new_bars_writes_nothing(self) -> None:
         count, _, _, insert = self.collect([], datetime(2026, 11, 27, tzinfo=UTC))

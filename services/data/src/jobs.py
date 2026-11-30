@@ -25,6 +25,7 @@ class Spec:
         schema: str,
         run: str,
         bars: str,
+        delay_minutes: int,
     ) -> None:
         self.name = name
         self.timeframe = timeframe
@@ -34,6 +35,7 @@ class Spec:
         self.schema = schema
         self.run = run
         self.bars = bars
+        self.delay_minutes = delay_minutes
 
     def with_symbols(self, symbols: list[str]) -> "Spec":
         """Copy of this spec for a given symbol list. A job template is shared by many runs."""
@@ -46,6 +48,7 @@ class Spec:
             self.schema,
             self.run,
             self.bars,
+            self.delay_minutes,
         )
 
     def guard(self) -> None:
@@ -226,6 +229,9 @@ class Config:
         if not isinstance(body, dict):
             raise SystemExit(f"{name} must be a mapping")
         fields = cls._strings(body, name, Spec._FIELDS)
+        delay = body.get("delay_minutes")
+        if not isinstance(delay, int) or isinstance(delay, bool) or delay < 0:
+            raise SystemExit(f"{name}.delay_minutes must be a whole number >= 0")
         ref = fields["schema"]
         prefix = "schemas."
         if not ref.startswith(prefix) or ref == prefix:
@@ -243,6 +249,7 @@ class Config:
             feed=fixed["feed"],
             mode=fixed["mode"],
             symbols=[],
+            delay_minutes=delay,
             **fields,
         )
 
@@ -297,5 +304,6 @@ class BarsJob:
                 spec.bars,
                 spec.timeframe,
                 spec.schema,
+                spec.delay_minutes,
             ).collect(client, run_id, key, secret)
         return f"bars={count}"

@@ -38,6 +38,7 @@ VALID: dict[str, Any] = {
             "schema": "schemas.bar",
             "run": "ext_run",
             "bars": "ext_bar",
+            "delay_minutes": 15,
         },
     },
     "runs": {
@@ -146,7 +147,9 @@ class TestConfigLoad(unittest.TestCase):
 
 class TestGuard(unittest.TestCase):
     def spec(self, mode: str = "live") -> Spec:
-        return Spec("j", "1Hour", "sip", mode, ["SPY"], "s.yml", "ext_run", "ext_bar")
+        return Spec(
+            "j", "1Hour", "sip", mode, ["SPY"], "s.yml", "ext_run", "ext_bar", 15
+        )
 
     def test_live_with_default_url_passes(self) -> None:
         with patch.dict(os.environ):
@@ -191,7 +194,7 @@ class TestBarsJob(unittest.TestCase):
             detail = BarsJob.run(object(), "run", load(), spec)
         self.assertEqual(detail, "bars=9")
         first = bars.call_args_list[0].args
-        self.assertEqual(first, ("SPY", "sip", "ext_bar", "1Hour", spec.schema))
+        self.assertEqual(first, ("SPY", "sip", "ext_bar", "1Hour", spec.schema, 15))
         bars.return_value.collect.assert_called_with(ANY, "run", "key", "secret")
 
 
