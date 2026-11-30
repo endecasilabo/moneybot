@@ -35,6 +35,12 @@ variable "bars_cron" {
   description = "America/New_York. Minute 35, 10:00-16:59, weekdays. Stores 1Hour SIP bars. A later run starts after the last stored bar."
 }
 
+variable "daily_cron" {
+  type        = string
+  default     = "35 0 * * *"
+  description = "America/New_York. 00:35 every day. Stores 1Day SIP bars for the etf universe."
+}
+
 variable "snapshot_cron" {
   type        = string
   default     = "*/15 9-16 * * 1-5"
