@@ -12,6 +12,7 @@
 !dbt/
 !dbt/dbt_project.yml
 !dbt/profiles.yml
+!dbt/packages.yml
 !dbt/macros/
 !dbt/macros/**
 !dbt/models/

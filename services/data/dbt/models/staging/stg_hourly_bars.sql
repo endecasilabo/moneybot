@@ -44,7 +44,8 @@ select
     volume,
     trade_count,
     vwap,
-    to_hex(sha256(to_json_string(struct(symbol, feed, timeframe, ts)))) as id
+    -- sqlfluff's jinja templater cannot resolve dbt_utils; dbt renders the macro.
+    {{ dbt_utils.generate_surrogate_key(['symbol', 'feed', 'timeframe', 'ts']) }} as id -- noqa: TMP, PRS, LT02, LT05
 from bar
 {% if is_incremental() %}
     where ts > (
