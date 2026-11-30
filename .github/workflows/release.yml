@@ -1,0 +1,58 @@
+# Every merge to main runs the secret scan first. If it passes, the merge gets the next patch tag
+# and a GitHub release, then calls Deploy.
+# A release made with GITHUB_TOKEN does not start other workflows, so Deploy is called directly.
+name: 🏷️ Release
+
+on:
+  push:
+    branches: [main]
+
+# One release at a time, so two merges never pick the same version.
+concurrency:
+  group: moneybot-release
+  cancel-in-progress: false
+
+jobs:
+  # First. A leaked key stops the release and the deploy before the tag exists.
+  security:
+    name: Security
+    permissions:
+      contents: read
+    uses: ./.github/workflows/security.yml
+
+  tag:
+    name: Tag
+    needs: security
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: write
+    outputs:
+      version: ${{ steps.next.outputs.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # Highest existing vX.Y.Z tag, plus one patch. Starts at v0.0.1 when there are no tags.
+      - name: Next version
+        id: next
+        run: |
+          last="$(git tag --list 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -n 1)"
+          last="${last:-v0.0.0}"
+          IFS=. read -r major minor patch <<< "${last#v}"
+          echo "version=v${major}.${minor}.$((patch + 1))" >> "$GITHUB_OUTPUT"
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.next.outputs.version }}
+        run: gh release create "$VERSION" --target "$GITHUB_SHA" --title "$VERSION" --generate-notes
+
+  deploy:
+    name: Deploy
+    needs: tag
+    permissions:
+      contents: read
+    uses: ./.github/workflows/deploy.yml
+    secrets: inherit
