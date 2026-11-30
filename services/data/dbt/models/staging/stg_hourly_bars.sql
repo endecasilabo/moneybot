@@ -44,7 +44,7 @@ select
     volume,
     trade_count,
     vwap,
-    to_hex(md5(concat(symbol, '|', feed, '|', timeframe, '|', cast(ts as string)))) as id
+    to_hex(sha256(to_json_string(struct(symbol, feed, timeframe, ts)))) as id
 from bar
 {% if is_incremental() %}
     where ts > (
