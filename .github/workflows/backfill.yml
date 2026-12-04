@@ -32,4 +32,4 @@ jobs:
         run: |
           set -euo pipefail
           test -n "$PROJECT_ID"
-          gcloud run jobs execute backfill --region "$REGION" --project "$PROJECT_ID" --wait
+          gcloud run jobs execute moneybot-job-data-backfill --region "$REGION" --project "$PROJECT_ID" --wait

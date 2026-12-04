@@ -6,7 +6,8 @@
 data "google_project" "this" {}
 
 locals {
-  # One entry per Cloud Run job. args is the moneybot subcommand.
+  # One entry per Cloud Run job. args is the moneybot subcommand. Names are moneybot-job-<key>,
+  # and the scheduler for a job is moneybot-scheduler-<key>.
   jobs = {
     data-hourly = {
       args = ["hourly"]
@@ -19,9 +20,9 @@ locals {
       cron    = var.daily_cron
       timeout = "1800s"
     }
-    backfill = {
+    data-backfill = {
       args = ["backfill"]
-      # Empty cron means no scheduler. Run it by hand: gcloud run jobs execute backfill.
+      # Empty cron means no scheduler. Run it by hand: gcloud run jobs execute moneybot-job-data-backfill.
       cron = ""
       # Raise this for a bigger backfill. Cloud Run allows up to 86400s.
       timeout = "3600s"
@@ -238,7 +239,7 @@ resource "google_service_account_iam_member" "scheduler_token_creator" {
 
 resource "google_cloud_run_v2_job" "bot" {
   for_each            = local.active_jobs
-  name                = each.key
+  name                = "moneybot-job-${each.key}"
   location            = var.region
   deletion_protection = false
 
@@ -313,7 +314,7 @@ resource "google_cloud_run_v2_job_iam_member" "invoker" {
 
 resource "google_cloud_scheduler_job" "bot" {
   for_each    = { for name, job in local.active_jobs : name => job if job.cron != "" }
-  name        = each.key
+  name        = "moneybot-scheduler-${each.key}"
   region      = var.region
   schedule    = each.value.cron
   time_zone   = "America/New_York"

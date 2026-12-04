@@ -23,9 +23,9 @@ Defined in `config.yml` under `runs`. Each Cloud Run job runs one of these.
 
 | Run | Cloud Run job | Schedule (New York) | Does |
 | --- | --- | --- | --- |
-| `hourly` | `data-hourly` | `35 10-16 * * 1-5` | `hourly_bar` for the ETFs, then `dbt_build` |
-| `daily` | `data-daily` | `35 0 * * *` | `daily_bar` for the ETFs, then `dbt_build` |
-| `backfill` | `backfill` | manual only | `hourly_backfill` and `daily_backfill` from Jan 1 of this year |
+| `hourly` | `moneybot-job-data-hourly` | `35 10-16 * * 1-5` | `hourly_bar` for the ETFs, then `dbt_build` |
+| `daily` | `moneybot-job-data-daily` | `35 0 * * *` | `daily_bar` for the ETFs, then `dbt_build` |
+| `backfill` | `moneybot-job-data-backfill` | manual only | `hourly_backfill` and `daily_backfill` from Jan 1 of this year |
 | `etf` | none | manual | `asset`, `hourly_bar`, `daily_bar` |
 | `dbt` | none | manual | `dbt_build` only |
 
