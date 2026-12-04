@@ -60,7 +60,7 @@ The `data` service ships one image. Two Cloud Run jobs. Two Cloud Scheduler trig
 | Job | Default cron | What it does |
 | --- | --- | --- |
 | `moneybot-snapshot` | `*/15 9-16 * * 1-5` | Reads the account, positions, and open orders. It does not decide and it does not trade |
-| `data-hourly` | `35 10-16 * * 1-5` | Stores split-adjusted 1-hour SIP bars for the configured symbol. It does not decide and it does not trade. The first run starts at 2016-01-01. Later runs start after the last stored bar, so a missed run fills the gap |
+| `moneybot-job-data-hourly` | `35 10-16 * * 1-5` | Stores split-adjusted 1-hour SIP bars for the configured symbol. It does not decide and it does not trade. The first run starts at 2016-01-01. Later runs start after the last stored bar, so a missed run fills the gap |
 
 The crons are Terraform variables.
 
@@ -111,7 +111,7 @@ A merged pull request into `main` runs **Deploy**. Direct pushes to `main` are r
 Then, from **Actions → Infra**, in this order:
 
 1. Action `secrets`. Loads the Alpaca keys into Secret Manager.
-2. Action `jobs`. Creates `moneybot-snapshot`, `data-hourly`, `data-daily`, and their schedulers on `collector:latest`.
+2. Action `jobs`. Creates `moneybot-snapshot`, `moneybot-job-data-hourly`, `moneybot-job-data-daily`, and their schedulers `moneybot-scheduler-data-hourly` and `moneybot-scheduler-data-daily`.
 
 Action `schema` runs dbt against BigQuery. The tables already exist after `infra`. A dbt model must not use the table ids `runs`, `signals`, `orders`, `account_snapshots`, `position_snapshots`, or `base_bar`.
 
