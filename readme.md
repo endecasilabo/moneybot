@@ -11,6 +11,7 @@ The 491% from 2023 is the futures World Cup. Those models are not published. Thi
 - [Rules](#rules)
 - [Services](#services)
 - [Jobs](#jobs)
+- [Dashboard](#dashboard)
 - [Data](#data)
 - [Deploy](#deploy)
 - [Infrastructure](#infrastructure)
@@ -42,6 +43,7 @@ There is no single app. Each runnable is a directory under `services/`, with its
 | Service | Path | What it runs |
 | --- | --- | --- |
 | `data` | [`services/data`](services/data) | `snapshot` and `bars`. It does not trade |
+| `dashboard` | [`services/dashboard`](services/dashboard) | Horizon UI (TypeScript) plus a tiny API. Cloud Run service behind IAP. See [Dashboard](#dashboard) |
 
 `services/data/src` is the Python package. Imports stay `src.*`. CI runs a service's unit tests only when that service has `tests/test_*.py`.
 
@@ -65,6 +67,26 @@ The `data` service ships one image. Two Cloud Run jobs. Two Cloud Scheduler trig
 The crons are Terraform variables.
 
 The picture of GCP, and which file owns which resource, is in [Infrastructure](#infrastructure).
+
+## Dashboard
+
+`services/dashboard` is one Cloud Run service: the Horizon UI TypeScript build (`web/`, MIT, based on [horizon-ui/horizon-ui-chakra-ts](https://github.com/horizon-ui/horizon-ui-chakra-ts), see `web/LICENSE`) and a tiny FastAPI server (`src/app.py`). v1 is login and access only: the page is empty and the server has no BigQuery access. Data comes in v2.
+
+Login and access control are Identity-Aware Proxy, not app code:
+
+- The service has no `allUsers` invoker. Only the IAP service agent has `roles/run.invoker`, so every request must pass IAP.
+- IAP lets in only the members in the `DASHBOARD_USERS` GitHub variable, as a comma-separated list: `user:a@x.com,group:team@x.com`. Terraform grants each one `roles/iap.httpsResourceAccessor`. Empty means nobody.
+- The service runs as `moneybot-dashboard`, which can only pull its image.
+
+One-time, in the console: configure the OAuth consent screen for the project (Internal if the Workspace org owns it, otherwise External with test users). Run Deploy again if the first `jobs` apply 404s on the IAP service agent.
+
+The URL is the `dashboard_url` Terraform output. The service uses `google-beta` because `iap_enabled` is not in the GA provider yet.
+
+The web app is TypeScript (`tsconfig.json`), built by Create React App. Its only dependency override is `react-custom-scrollbars-2` pinned to React 19 in `package.json`, because the scrollbar library still declares React 18 as its peer.
+
+The dashboard is a PWA: installable from the browser, with a manifest, icons, and a service worker (`web/public/service-worker.js`) that caches only the app shell, never `/api/*`. The manifest link uses `crossorigin="use-credentials"` so IAP's cookie goes with the request. The worker only registers in a production build, over HTTPS.
+
+Local run: `make service-dashboard`, then open http://localhost:8080. It frees port 8080, builds the web app, and serves it. Locally there is no IAP, so the email in the navbar is empty. For UI work with hot reload, run the server and `cd services/dashboard/web && npm start` (port 3000, proxies `/api` to 8080).
 
 ## Data
 
@@ -111,7 +133,7 @@ A merged pull request into `main` runs **Deploy**. Direct pushes to `main` are r
 Then, from **Actions → Infra**, in this order:
 
 1. Action `secrets`. Loads the Alpaca keys into Secret Manager.
-2. Action `jobs`. Creates `moneybot-snapshot`, `moneybot-job-data-hourly`, `moneybot-job-data-daily`, and their schedulers `moneybot-scheduler-data-hourly` and `moneybot-scheduler-data-daily`.
+2. Action `jobs`. Creates `moneybot-job-data-hourly`, `moneybot-job-data-daily`, and their schedulers `moneybot-scheduler-data-hourly` and `moneybot-scheduler-data-daily`.
 
 Action `schema` runs dbt against BigQuery. The tables already exist after `infra`. A dbt model must not use the table ids `runs`, `signals`, `orders`, `account_snapshots`, `position_snapshots`, or `base_bar`.
 
@@ -128,7 +150,7 @@ GCP layout for moneybot. Terraform in `infraestructure/` creates it.
 | [`terraform.tf`](infraestructure/terraform.tf) | Terraform and provider version pins |
 | [`backend.tf`](infraestructure/backend.tf) | GCS state backend. The bucket name is passed at `init` |
 | [`providers.tf`](infraestructure/providers.tf) | Google provider, project, and region |
-| [`variables.tf`](infraestructure/variables.tf) | Inputs. An empty `image` skips the jobs |
+| [`variables.tf`](infraestructure/variables.tf) | Inputs. An empty `image` skips the jobs. An empty `dashboard_image` skips the dashboard |
 | [`main.tf`](infraestructure/main.tf) | Every resource |
 | [`outputs.tf`](infraestructure/outputs.tf) | Image repository and BigQuery dataset id |
 
@@ -181,6 +203,8 @@ Scheduler and the jobs run in `America/New_York`. The job uses its own service a
 | `moneybot-sa` | GitHub Actions | Apply this config and submit Cloud Build. Roles are `google_project_iam_member.deployer` in [`main.tf`](infraestructure/main.tf) |
 | `moneybot-job` | The Cloud Run jobs | Edit the BigQuery dataset, run query jobs, read the two Alpaca secrets, pull the image |
 | `moneybot-scheduler` | Cloud Scheduler | Call `jobs.run` |
+| `moneybot-dashboard` | The dashboard Cloud Run service | Pull the image |
+| IAP service agent | Google-managed | Invoke the dashboard. Appears after `iap.googleapis.com` is used once |
 | Cloud Build service account | `gcloud builds submit` | Push the image, update a job, write logs, act as `moneybot-job` |
 | Scheduler service agent | Google-managed | Mint the OAuth token for `moneybot-scheduler` |
 

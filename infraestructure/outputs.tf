@@ -14,3 +14,8 @@ output "datasets" {
   description = "external, staging, intermediate, and mart."
   value       = [for name in local.layers : google_bigquery_dataset.layer[name].dataset_id]
 }
+
+output "dashboard_url" {
+  description = "Dashboard URL. Empty until dashboard_image is set. Opens only for dashboard_users, through IAP."
+  value       = local.dashboard_on ? google_cloud_run_v2_service.dashboard[0].uri : ""
+}

@@ -1,0 +1,11 @@
+# Context is services/dashboard. Anything not listed stays out of the image.
+*
+
+!entrypoint.py
+!requirements.txt
+!src/
+!src/*.py
+!web/
+# Local installs and build output. The web stage runs npm ci and npm run build itself.
+web/node_modules
+web/build

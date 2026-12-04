@@ -39,6 +39,11 @@
 !services/**/src/**/*.py
 !services/**/tests/
 !services/**/tests/*.py
+!services/dashboard/web/**
+services/dashboard/web/node_modules/
+services/dashboard/web/build/
+services/dashboard/static
+services/**/.venv/
 !services/data/dbt/
 !services/data/dbt/dbt_project.yml
 !services/data/dbt/profiles.yml
