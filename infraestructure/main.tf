@@ -237,9 +237,10 @@ resource "google_service_account_iam_member" "scheduler_token_creator" {
 # Skipped while var.image is empty. Same image, one Cloud Run job per entry in local.jobs.
 
 resource "google_cloud_run_v2_job" "bot" {
-  for_each = local.active_jobs
-  name     = each.key
-  location = var.region
+  for_each            = local.active_jobs
+  name                = each.key
+  location            = var.region
+  deletion_protection = false
 
   template {
     template {
