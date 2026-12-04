@@ -133,7 +133,7 @@ A merged pull request into `main` runs **Deploy**. Direct pushes to `main` are r
 Then, from **Actions → Infra**, in this order:
 
 1. Action `secrets`. Loads the Alpaca keys into Secret Manager.
-2. Action `jobs`. Creates `moneybot-job-data-hourly`, `moneybot-job-data-daily`, and their schedulers `moneybot-scheduler-data-hourly` and `moneybot-scheduler-data-daily`.
+2. Action `jobs`. Creates `moneybot-snapshot`, `moneybot-job-data-hourly`, `moneybot-job-data-daily`, and their schedulers `moneybot-scheduler-data-hourly` and `moneybot-scheduler-data-daily`.
 
 Action `schema` runs dbt against BigQuery. The tables already exist after `infra`. A dbt model must not use the table ids `runs`, `signals`, `orders`, `account_snapshots`, `position_snapshots`, or `base_bar`.
 
