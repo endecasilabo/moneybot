@@ -1,4 +1,4 @@
-.PHONY: help init git test commit
+.PHONY: help init git test commit service-dashboard
 
 ifeq ($(OS),Windows_NT)
 DETECTED_OS := windows
@@ -44,6 +44,14 @@ test: ## Unit tests for services with changed files
 		PYTHONPATH="$$dir" .venv/bin/python -m unittest discover -s "$$dir/tests" || fail=1; \
 	done; \
 	test "$$fail" = 0
+
+service-dashboard: ## Run the dashboard locally: free :8080, build the web app, serve UI and API on :8080
+	@pids=$$(lsof -ti :8080 -sTCP:LISTEN); test -z "$$pids" || { echo "stopping pid(s) on :8080: $$pids"; kill $$pids; sleep 1; }
+	test -x services/dashboard/.venv/bin/python || python3.12 -m venv services/dashboard/.venv
+	services/dashboard/.venv/bin/pip install -q -r services/dashboard/requirements.txt
+	cd services/dashboard/web && npm install --no-audit --no-fund && npm run build
+	ln -sfn web/build services/dashboard/static
+	cd services/dashboard && PORT=8080 .venv/bin/python entrypoint.py
 
 commit: ## Status, stage all, test changed services, then commit as "(emoji) type - message"
 	@git status

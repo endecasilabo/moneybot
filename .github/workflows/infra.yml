@@ -61,27 +61,36 @@ jobs:
         env:
           PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
           REGION: ${{ vars.GCP_REGION }}
+          DASHBOARD_USERS: ${{ vars.DASHBOARD_USERS }}
         run: |
           region="${REGION:-us-central1}"
           # An empty image removes the jobs from the config, so Terraform would destroy them.
-          # Once data:latest exists, infra applies with it and keeps the jobs.
+          # Once data:latest exists, infra applies with it and keeps the jobs. Same for the dashboard image.
           image="${region}-docker.pkg.dev/${PROJECT_ID}/moneybot/data:latest"
           if ! gcloud artifacts docker images describe "$image" --project "$PROJECT_ID" >/dev/null 2>&1; then
             image=""
           fi
+          dashboard_image="${region}-docker.pkg.dev/${PROJECT_ID}/moneybot/dashboard:latest"
+          if ! gcloud artifacts docker images describe "$dashboard_image" --project "$PROJECT_ID" >/dev/null 2>&1; then
+            dashboard_image=""
+          fi
           terraform -chdir=infraestructure apply -input=false -auto-approve \
-            -var="project_id=${PROJECT_ID}" -var="region=${region}" -var="image=${image}"
+            -var="project_id=${PROJECT_ID}" -var="region=${region}" -var="image=${image}" \
+            -var="dashboard_image=${dashboard_image}" -var="dashboard_users=${DASHBOARD_USERS}"
 
       - name: Terraform apply jobs
         if: inputs.action == 'jobs'
         env:
           PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
           REGION: ${{ vars.GCP_REGION }}
+          DASHBOARD_USERS: ${{ vars.DASHBOARD_USERS }}
         run: |
           region="${REGION:-us-central1}"
           image="${region}-docker.pkg.dev/${PROJECT_ID}/moneybot/data:latest"
+          dashboard_image="${region}-docker.pkg.dev/${PROJECT_ID}/moneybot/dashboard:latest"
           terraform -chdir=infraestructure apply -input=false -auto-approve \
-            -var="project_id=${PROJECT_ID}" -var="region=${region}" -var="image=${image}"
+            -var="project_id=${PROJECT_ID}" -var="region=${region}" -var="image=${image}" \
+            -var="dashboard_image=${dashboard_image}" -var="dashboard_users=${DASHBOARD_USERS}"
 
       - name: Load Secrets
         if: inputs.action == 'secrets'

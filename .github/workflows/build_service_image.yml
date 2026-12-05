@@ -114,3 +114,15 @@ jobs:
                 ;;
             esac
           done
+
+          # A service pins the digest the same way, so repoint services that run this image.
+          for svc in $(gcloud run services list --region "$REGION" --project "$PROJECT_ID" --format='value(metadata.name)'); do
+            current="$(gcloud run services describe "$svc" --region "$REGION" --project "$PROJECT_ID" \
+              --format='value(spec.template.spec.containers[0].image)')"
+            case "$current" in
+              "${registry}/${SERVICE}:"*|"${registry}/${SERVICE}@"*)
+                echo "updating service ${svc} to ${image_uri}"
+                gcloud run services update "$svc" --image "$image_uri" --region "$REGION" --project "$PROJECT_ID" --quiet
+                ;;
+            esac
+          done

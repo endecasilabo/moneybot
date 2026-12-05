@@ -47,6 +47,14 @@ locals {
     "roles/iam.serviceAccountAdmin",
     "roles/iam.serviceAccountUser",
     "roles/resourcemanager.projectIamAdmin",
+    "roles/iap.admin",
+  ])
+  # Google-managed IAP identity. Like the scheduler agent, it appears after iap.googleapis.com has been used once.
+  iap_agent = "serviceAccount:service-${data.google_project.this.number}@gcp-sa-iap.iam.gserviceaccount.com"
+  # Empty dashboard_image skips the dashboard, same as image for the jobs.
+  dashboard_on = var.dashboard_image != ""
+  dashboard_members = toset([
+    for m in split(",", var.dashboard_users) : trimspace(m) if trimspace(m) != ""
   ])
 }
 
@@ -64,6 +72,7 @@ resource "google_project_service" "apis" {
     "secretmanager.googleapis.com",
     "artifactregistry.googleapis.com",
     "cloudbuild.googleapis.com",
+    "iap.googleapis.com",
   ])
   service            = each.value
   disable_on_destroy = false
@@ -373,4 +382,76 @@ resource "google_service_account_iam_member" "cloudbuild_runs_as_job" {
   role               = "roles/iam.serviceAccountUser"
   member             = "serviceAccount:${local.cloudbuild_sa}"
   depends_on         = [time_sleep.ready]
+}
+
+# Dashboard: Purity UI plus a tiny API in one Cloud Run service. No BigQuery access yet (v2).
+# IAP does the Google login. Only the IAP service agent can invoke the service, so there is no
+# path around IAP. dashboard_users decide who IAP lets in. Skipped while var.dashboard_image is empty.
+# Before first use, configure the OAuth consent screen for the project (console, one time).
+
+resource "google_service_account" "dashboard" {
+  account_id   = "moneybot-dashboard"
+  display_name = "moneybot dashboard"
+  depends_on   = [time_sleep.ready]
+}
+
+resource "google_artifact_registry_repository_iam_member" "dashboard_reader" {
+  location   = google_artifact_registry_repository.bot.location
+  repository = google_artifact_registry_repository.bot.repository_id
+  role       = "roles/artifactregistry.reader"
+  member     = "serviceAccount:${google_service_account.dashboard.email}"
+}
+
+resource "google_service_account_iam_member" "cloudbuild_runs_as_dashboard" {
+  service_account_id = google_service_account.dashboard.name
+  role               = "roles/iam.serviceAccountUser"
+  member             = "serviceAccount:${local.cloudbuild_sa}"
+  depends_on         = [time_sleep.ready]
+}
+
+resource "google_cloud_run_v2_service" "dashboard" {
+  provider            = google-beta
+  count               = local.dashboard_on ? 1 : 0
+  name                = "moneybot-cloudrun-dashboard"
+  location            = var.region
+  launch_stage        = "BETA"
+  iap_enabled         = true
+  ingress             = "INGRESS_TRAFFIC_ALL"
+  deletion_protection = false
+
+  template {
+    service_account = google_service_account.dashboard.email
+    scaling {
+      min_instance_count = 0
+      max_instance_count = 2
+    }
+    containers {
+      image = var.dashboard_image
+    }
+  }
+
+  depends_on = [
+    time_sleep.ready,
+    google_artifact_registry_repository_iam_member.dashboard_reader,
+  ]
+}
+
+# The only invoker. A request that does not come through IAP gets a 403 from Cloud Run.
+# This agent does not exist until the IAP API has been used once. Re-run infra if this 404s.
+resource "google_cloud_run_v2_service_iam_member" "dashboard_iap_invoker" {
+  count    = local.dashboard_on ? 1 : 0
+  name     = google_cloud_run_v2_service.dashboard[0].name
+  location = var.region
+  role     = "roles/run.invoker"
+  member   = local.iap_agent
+}
+
+# Who may sign in. Anyone else gets an IAP 403 after the Google login.
+resource "google_iap_web_cloud_run_service_iam_member" "dashboard_users" {
+  for_each               = local.dashboard_on ? local.dashboard_members : toset([])
+  project                = var.project_id
+  location               = var.region
+  cloud_run_service_name = google_cloud_run_v2_service.dashboard[0].name
+  role                   = "roles/iap.httpsResourceAccessor"
+  member                 = each.value
 }
