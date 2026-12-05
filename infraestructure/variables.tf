@@ -53,12 +53,8 @@ variable "dashboard_image" {
   description = "dashboard image URI with tag. Empty skips the dashboard Cloud Run service, so infra can apply before the first image exists."
 }
 
-variable "dashboard_users" {
+variable "dashboard_users_version" {
   type        = string
-  default     = ""
-  description = "Comma-separated IAM members allowed through IAP, for example user:a@x.com,group:team@x.com. Empty means nobody can open the dashboard."
-  validation {
-    condition     = alltrue([for m in split(",", var.dashboard_users) : trimspace(m) == "" || can(regex("^(user|group|domain):", trimspace(m)))])
-    error_message = "Each member must start with user:, group:, or domain:."
-  }
+  default     = "v1"
+  description = "Version of the Parameter Manager parameter moneybot-dashboard-users to read. Holds the comma-separated IAM members allowed through IAP. Create a new version with gcloud, then bump this."
 }

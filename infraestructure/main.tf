@@ -48,14 +48,16 @@ locals {
     "roles/iam.serviceAccountUser",
     "roles/resourcemanager.projectIamAdmin",
     "roles/iap.admin",
+    "roles/parametermanager.admin",
   ])
   # Google-managed IAP identity. Like the scheduler agent, it appears after iap.googleapis.com has been used once.
   iap_agent = "serviceAccount:service-${data.google_project.this.number}@gcp-sa-iap.iam.gserviceaccount.com"
   # Empty dashboard_image skips the dashboard, same as image for the jobs.
   dashboard_on = var.dashboard_image != ""
-  dashboard_members = toset([
-    for m in split(",", var.dashboard_users) : trimspace(m) if trimspace(m) != ""
-  ])
+  # Parameter data is base64 in state. Decoded, it is the comma-separated member list.
+  dashboard_members = local.dashboard_on ? toset([
+    for m in split(",", base64decode(data.google_parameter_manager_parameter_version.dashboard_users[0].parameter_data)) : trimspace(m) if trimspace(m) != ""
+  ]) : toset([])
 }
 
 # Leave them on if this config is destroyed. Other things in the project may use them.
@@ -73,6 +75,7 @@ resource "google_project_service" "apis" {
     "artifactregistry.googleapis.com",
     "cloudbuild.googleapis.com",
     "iap.googleapis.com",
+    "parametermanager.googleapis.com",
   ])
   service            = each.value
   disable_on_destroy = false
@@ -386,7 +389,7 @@ resource "google_service_account_iam_member" "cloudbuild_runs_as_job" {
 
 # Dashboard: Purity UI plus a tiny API in one Cloud Run service. No BigQuery access yet (v2).
 # IAP does the Google login. Only the IAP service agent can invoke the service, so there is no
-# path around IAP. dashboard_users decide who IAP lets in. Skipped while var.dashboard_image is empty.
+# path around IAP. The Parameter Manager members decide who IAP lets in. Skipped while var.dashboard_image is empty.
 # Before first use, configure the OAuth consent screen for the project (console, one time).
 
 resource "google_service_account" "dashboard" {
@@ -444,6 +447,20 @@ resource "google_cloud_run_v2_service_iam_member" "dashboard_iap_invoker" {
   location = var.region
   role     = "roles/run.invoker"
   member   = local.iap_agent
+}
+
+# Member list lives in Parameter Manager, not git. Terraform owns the parameter; its versions are
+# created with gcloud. Create one before the first apply with dashboard_image set. See readme.md.
+resource "google_parameter_manager_parameter" "dashboard_users" {
+  parameter_id = "moneybot-dashboard-users"
+  format       = "UNFORMATTED"
+  depends_on   = [google_project_service.apis]
+}
+
+data "google_parameter_manager_parameter_version" "dashboard_users" {
+  count                = local.dashboard_on ? 1 : 0
+  parameter            = google_parameter_manager_parameter.dashboard_users.parameter_id
+  parameter_version_id = var.dashboard_users_version
 }
 
 # Who may sign in. Anyone else gets an IAP 403 after the Google login.
