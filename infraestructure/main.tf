@@ -449,17 +449,11 @@ resource "google_cloud_run_v2_service_iam_member" "dashboard_iap_invoker" {
   member   = local.iap_agent
 }
 
-# Member list lives in Parameter Manager, not git. Terraform owns the parameter; its versions are
-# created with gcloud. Create one before the first apply with dashboard_image set. See readme.md.
-resource "google_parameter_manager_parameter" "dashboard_users" {
-  parameter_id = "moneybot-dashboard-users"
-  format       = "UNFORMATTED"
-  depends_on   = [google_project_service.apis]
-}
-
+# Member list lives in Parameter Manager, not git. The parameter and its versions are created with
+# gcloud, not Terraform. Terraform only reads the version. See readme.md.
 data "google_parameter_manager_parameter_version" "dashboard_users" {
   count                = local.dashboard_on ? 1 : 0
-  parameter            = google_parameter_manager_parameter.dashboard_users.parameter_id
+  parameter            = "moneybot-dashboard-users"
   parameter_version_id = var.dashboard_users_version
 }
 

@@ -80,10 +80,14 @@ Login and access control are Identity-Aware Proxy, not app code:
 
 ```bash
 echo -n 'user:a@x.com,user:b@x.com' > /tmp/dashboard-users.txt
-gcloud parametermanager parameters versions create v2 --parameter=moneybot-dashboard-users --location=global --payload-data-from-file=/tmp/dashboard-users.txt && rm /tmp/dashboard-users.txt
+gcloud parametermanager parameters versions create v2 --parameter=moneybot-dashboard-users --location=global --project=PROJECT_ID --payload-data-from-file=/tmp/dashboard-users.txt && rm /tmp/dashboard-users.txt
 ```
 
-The first Deploy creates the parameter. It then fails reading `v1` if that version does not exist yet. Create `v1` the same way and Deploy again.
+The parameter itself is created once, by hand, before the first version (`v1`):
+
+```bash
+gcloud parametermanager parameters create moneybot-dashboard-users --location=global --parameter-format=UNFORMATTED --project=PROJECT_ID
+```
 - The service runs as `moneybot-dashboard`, which can only pull its image.
 
 One-time, in the console: configure the OAuth consent screen for the project (Internal if the Workspace org owns it, otherwise External with test users). Run Deploy again if the first `jobs` apply 404s on the IAP service agent.
