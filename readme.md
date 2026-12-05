@@ -75,10 +75,36 @@ The picture of GCP, and which file owns which resource, is in [Infrastructure](#
 Login and access control are Identity-Aware Proxy, not app code:
 
 - The service has no `allUsers` invoker. Only the IAP service agent has `roles/run.invoker`, so every request must pass IAP.
-- IAP lets in only the members in the `DASHBOARD_USERS` GitHub variable, as a comma-separated list: `user:a@x.com,group:team@x.com`. Terraform grants each one `roles/iap.httpsResourceAccessor`. Empty means nobody.
+- IAP lets in only the members listed in the Parameter Manager parameter `moneybot-dashboard-users` (global), as a comma-separated list: `user:a@x.com,user:b@x.com`. Terraform grants each one `roles/iap.httpsResourceAccessor`. Empty means nobody.
+- To change who gets in, create a new version and bump `dashboard_users_version` (default `v1`) in `variables.tf`, then Deploy:
+
+```bash
+echo -n 'user:a@x.com,user:b@x.com' > /tmp/dashboard-users.txt
+gcloud parametermanager parameters versions create v2 --parameter=moneybot-dashboard-users --location=global --payload-data-from-file=/tmp/dashboard-users.txt && rm /tmp/dashboard-users.txt
+```
+
+The first Deploy creates the parameter. It then fails reading `v1` if that version does not exist yet. Create `v1` the same way and Deploy again.
 - The service runs as `moneybot-dashboard`, which can only pull its image.
 
 One-time, in the console: configure the OAuth consent screen for the project (Internal if the Workspace org owns it, otherwise External with test users). Run Deploy again if the first `jobs` apply 404s on the IAP service agent.
+
+A project outside a Google Cloud organization also needs a custom OAuth client. IAP's Google-managed client only exists inside an organization, so without one every request gets a 502 `Empty Google Account OAuth client ID(s)/secret(s)`:
+
+1. Google Auth Platform, Clients, Create client, type Web application. Copy the secret (shown once).
+2. Edit the client and add the redirect URI `https://iap.googleapis.com/v1/oauth/clientIds/CLIENT_ID:handleRedirect`.
+3. Hand it to IAP for the whole project, from your own terminal so the secret stays out of logs:
+
+```bash
+cat > /tmp/iap.yaml <<'EOF'
+access_settings:
+  oauth_settings:
+    client_id: CLIENT_ID
+    client_secret: CLIENT_SECRET
+EOF
+gcloud iap settings set /tmp/iap.yaml --project=PROJECT_ID && rm /tmp/iap.yaml
+```
+
+While the consent screen is in Testing, only listed test users can sign in, and sign-ins expire after about 7 days. Publish it to avoid that. IAP and the `moneybot-dashboard-users` parameter still decide who gets in.
 
 The URL is the `dashboard_url` Terraform output. The service uses `google-beta` because `iap_enabled` is not in the GA provider yet.
 
@@ -133,7 +159,7 @@ A merged pull request into `main` runs **Deploy**. Direct pushes to `main` are r
 Then, from **Actions → Infra**, in this order:
 
 1. Action `secrets`. Loads the Alpaca keys into Secret Manager.
-2. Action `jobs`. Creates `moneybot-snapshot`, `moneybot-job-data-hourly`, `moneybot-job-data-daily`, and their schedulers `moneybot-scheduler-data-hourly` and `moneybot-scheduler-data-daily`.
+2. Action `jobs`. Creates `moneybot-job-data-hourly`, `moneybot-job-data-daily`, and their schedulers `moneybot-scheduler-data-hourly` and `moneybot-scheduler-data-daily`.
 
 Action `schema` runs dbt against BigQuery. The tables already exist after `infra`. A dbt model must not use the table ids `runs`, `signals`, `orders`, `account_snapshots`, `position_snapshots`, or `base_bar`.
 
