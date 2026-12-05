@@ -55,9 +55,9 @@ locals {
   # Empty dashboard_image skips the dashboard, same as image for the jobs.
   dashboard_on = var.dashboard_image != ""
   # Parameter data is base64 in state. Decoded, it is the comma-separated member list.
-  dashboard_members = local.dashboard_on ? toset([
+  dashboard_members = local.dashboard_on ? [
     for m in split(",", base64decode(data.google_parameter_manager_parameter_version.dashboard_users[0].parameter_data)) : trimspace(m) if trimspace(m) != ""
-  ]) : toset([])
+  ] : []
 }
 
 # Leave them on if this config is destroyed. Other things in the project may use them.
@@ -464,11 +464,13 @@ data "google_parameter_manager_parameter_version" "dashboard_users" {
 }
 
 # Who may sign in. Anyone else gets an IAP 403 after the Google login.
-resource "google_iap_web_cloud_run_service_iam_member" "dashboard_users" {
-  for_each               = local.dashboard_on ? local.dashboard_members : toset([])
+# A binding takes the whole list, so the members can come from data. for_each over them does not plan.
+# Authoritative: members added to this role by hand are removed on the next apply.
+resource "google_iap_web_cloud_run_service_iam_binding" "dashboard_users" {
+  count                  = local.dashboard_on ? 1 : 0
   project                = var.project_id
   location               = var.region
   cloud_run_service_name = google_cloud_run_v2_service.dashboard[0].name
   role                   = "roles/iap.httpsResourceAccessor"
-  member                 = each.value
+  members                = local.dashboard_members
 }
