@@ -112,7 +112,7 @@ While the consent screen is in Testing, only listed test users can sign in, and 
 
 The URL is the `dashboard_url` Terraform output. The service uses `google-beta` because `iap_enabled` is not in the GA provider yet.
 
-The web app is TypeScript (`tsconfig.json`), built by Create React App. Its only dependency override is `react-custom-scrollbars-2` pinned to React 19 in `package.json`, because the scrollbar library still declares React 18 as its peer.
+The web app is TypeScript (`tsconfig.json`), built by Create React App. `package.json` has two npm `overrides`: `react-custom-scrollbars-2` is pinned to React 19, because the scrollbar library still declares React 18 as its peer, and `react-error-overlay` is pinned to 6.0.9. `react-icons` is pinned to 5.2.1 because later versions break Chakra's `as` prop types. Keep `package-lock.json` in sync: the image build runs `npm ci`, which fails on any mismatch. Regenerate it with `npm install --package-lock-only` using npm 10, the version in the `node:18` image.
 
 The dashboard is a PWA: installable from the browser, with a manifest, icons, and a service worker (`web/public/service-worker.js`) that caches only the app shell, never `/api/*`. The manifest link uses `crossorigin="use-credentials"` so IAP's cookie goes with the request. The worker only registers in a production build, over HTTPS.
 
