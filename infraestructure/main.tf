@@ -54,9 +54,9 @@ locals {
   iap_agent = "serviceAccount:service-${data.google_project.this.number}@gcp-sa-iap.iam.gserviceaccount.com"
   # Empty dashboard_image skips the dashboard, same as image for the jobs.
   dashboard_on = var.dashboard_image != ""
-  # Parameter data is base64 in state. Decoded, it is the comma-separated member list.
+  # The data source already returns the payload as text: the comma-separated member list.
   dashboard_members = local.dashboard_on ? [
-    for m in split(",", base64decode(data.google_parameter_manager_parameter_version.dashboard_users[0].parameter_data)) : trimspace(m) if trimspace(m) != ""
+    for m in split(",", data.google_parameter_manager_parameter_version.dashboard_users[0].parameter_data) : trimspace(m) if trimspace(m) != ""
   ] : []
 }
 
