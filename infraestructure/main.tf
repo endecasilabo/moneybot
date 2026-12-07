@@ -430,6 +430,19 @@ resource "google_cloud_run_v2_service" "dashboard" {
     }
     containers {
       image = var.dashboard_image
+      # Read by src/app.py. The data jobs use the same names.
+      env {
+        name  = "GCP_PROJECT"
+        value = var.project_id
+      }
+      env {
+        name  = "BQ_DATASET"
+        value = google_bigquery_dataset.layer["external"].dataset_id
+      }
+      env {
+        name  = "BQ_LOCATION"
+        value = var.bq_location
+      }
     }
   }
 
