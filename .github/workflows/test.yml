@@ -27,7 +27,7 @@ jobs:
           test "$missing" = 0
 
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Set up uv and Python 3.12
         uses: astral-sh/setup-uv@v10.3.3
