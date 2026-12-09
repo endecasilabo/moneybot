@@ -3,8 +3,7 @@
 # BuildKit resolves every FROM even with --target bedrock, so this cannot be empty.
 ARG BEDROCK_IMAGE=bedrock
 
-# Horizon UI is a Create React App project (react-scripts 5). Keep Node on a version CRA 5 builds on.
-FROM node:18-slim AS web
+FROM node:20-slim AS web
 WORKDIR /web
 COPY web/package.json web/package-lock.json ./
 RUN npm ci --no-audit --no-fund
