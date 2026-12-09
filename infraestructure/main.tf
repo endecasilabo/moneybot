@@ -412,6 +412,19 @@ resource "google_service_account_iam_member" "cloudbuild_runs_as_dashboard" {
   depends_on         = [time_sleep.ready]
 }
 
+# Read-only access to external.ext_run plus permission to run BigQuery query jobs.
+resource "google_project_iam_member" "dashboard_bq_job_user" {
+  project = var.project_id
+  role    = "roles/bigquery.jobUser"
+  member  = "serviceAccount:${google_service_account.dashboard.email}"
+}
+
+resource "google_bigquery_dataset_iam_member" "dashboard_external_viewer" {
+  dataset_id = google_bigquery_dataset.layer["external"].dataset_id
+  role       = "roles/bigquery.dataViewer"
+  member     = "serviceAccount:${google_service_account.dashboard.email}"
+}
+
 resource "google_cloud_run_v2_service" "dashboard" {
   provider            = google-beta
   count               = local.dashboard_on ? 1 : 0
