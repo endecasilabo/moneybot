@@ -67,9 +67,12 @@ jobs:
 # Runs. python entrypoint.py hourly executes each job below, in order.
 # symbols lists groups from the symbols section. The job runs once per ticker in those groups.
 runs:
-  # The scheduled run. Bars go to external first. dbt build runs only if they all succeeded.
+  # The scheduled run. Asset rows, then bars go to external first. dbt build runs only if they all succeeded.
   hourly:
     jobs:
+      asset:
+        symbols:
+          - symbols.etf
       hourly_bar:
         symbols:
           - symbols.etf
