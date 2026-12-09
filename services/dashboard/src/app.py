@@ -1,17 +1,45 @@
-"""Dashboard server: the built web app plus a tiny API. No data access yet.
+"""Dashboard server: the built web app plus a tiny API. Reads BigQuery, never writes.
 
 IAP sits in front of Cloud Run, so every request here is already a signed-in, allowlisted user.
 The email header is for display only.
+
+BigQuery config comes from env, the same names the data jobs use: GCP_PROJECT, BQ_DATASET, BQ_LOCATION.
+On Cloud Run the client uses the moneybot-dashboard service account. Locally it uses
+`gcloud auth application-default login`.
 """
 
+import os
+from functools import lru_cache
 from pathlib import Path
 
-from fastapi import FastAPI, Header
+from fastapi import FastAPI, Header, HTTPException, Query
 from fastapi.staticfiles import StaticFiles
+from google.api_core.exceptions import GoogleAPICallError
+from google.auth.exceptions import GoogleAuthError
+from google.cloud import bigquery
 
 STATIC = Path(__file__).resolve().parent.parent / "static"
 
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+
+
+def _env(name: str) -> str:
+    # Missing config is a 500 that names the variable, not a bare KeyError traceback.
+    value = os.environ.get(name, "").strip()
+    if not value:
+        raise HTTPException(500, f"{name} is not set")
+    return value
+
+
+@lru_cache
+def _bq() -> bigquery.Client:
+    """One client for the process. Queries default to the BQ_DATASET dataset."""
+    project, dataset = _env("GCP_PROJECT"), _env("BQ_DATASET")
+    client = bigquery.Client(project=project, location=_env("BQ_LOCATION"))
+    client.default_query_job_config = bigquery.QueryJobConfig(
+        default_dataset=bigquery.DatasetReference(project, dataset),
+    )
+    return client
 
 
 @app.get("/api/health")
@@ -24,6 +52,23 @@ def me(x_goog_authenticated_user_email: str | None = Header(default=None)) -> di
     # IAP sends "accounts.google.com:user@example.com".
     email = (x_goog_authenticated_user_email or "").split(":")[-1]
     return {"email": email}
+
+
+@app.get("/api/runs")
+def runs(limit: int = Query(default=50, ge=1, le=500)) -> list[dict]:
+    # Latest rows of external.ext_run, newest first. Behind IAP, so the error text is safe to show.
+    job_config = bigquery.QueryJobConfig(
+        query_parameters=[bigquery.ScalarQueryParameter("limit", "INT64", limit)],
+    )
+    sql = "SELECT job, status, detail, started_at, finished_at FROM ext_run ORDER BY started_at DESC LIMIT @limit"
+    try:
+        rows = _bq().query(sql, job_config=job_config).result()
+        return [dict(row.items()) for row in rows]
+    except (
+        GoogleAPICallError,
+        GoogleAuthError,
+    ) as e:  # GoogleAuthError: no ADC, or expired ADC (RefreshError)
+        raise HTTPException(502, str(e)) from e
 
 
 # Mounted last so /api/* wins. HashRouter in the web app means no SPA fallback is needed.
