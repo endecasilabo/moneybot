@@ -27,9 +27,22 @@ counts AS (
   WHERE timeframe = '1Hour'
     AND ts >= TIMESTAMP_TRUNC(TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 7 DAY), HOUR)
   GROUP BY 1
+),
+errs AS (
+  SELECT TIMESTAMP_TRUNC(started_at, HOUR) AS hr, COUNT(*) AS errors
+  FROM ext_run
+  WHERE job = 'hourly_bar'
+    AND status != 'ok'
+    AND started_at >= TIMESTAMP_TRUNC(TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 7 DAY), HOUR)
+  GROUP BY 1
 )
-SELECT FORMAT_TIMESTAMP('%m-%d %H:00', hours.hr) AS label, COALESCE(counts.bars, 0) AS bars
-FROM hours LEFT JOIN counts USING (hr)
+SELECT
+  FORMAT_TIMESTAMP('%m-%d %H:00', hours.hr) AS label,
+  COALESCE(counts.bars, 0) AS bars,
+  COALESCE(errs.errors, 0) AS errors
+FROM hours
+LEFT JOIN counts USING (hr)
+LEFT JOIN errs USING (hr)
 ORDER BY hours.hr ASC`;
 
 const DAILY_7D_SQL = `WITH days AS (
@@ -42,15 +55,28 @@ counts AS (
   WHERE timeframe = '1Day'
     AND ts >= TIMESTAMP(DATE_SUB(CURRENT_DATE(), INTERVAL 7 DAY))
   GROUP BY 1
+),
+errs AS (
+  SELECT DATE(started_at) AS d, COUNT(*) AS errors
+  FROM ext_run
+  WHERE job = 'daily_bar'
+    AND status != 'ok'
+    AND started_at >= TIMESTAMP(DATE_SUB(CURRENT_DATE(), INTERVAL 7 DAY))
+  GROUP BY 1
 )
-SELECT FORMAT_DATE('%m-%d', days.d) AS label, COALESCE(counts.bars, 0) AS bars
-FROM days LEFT JOIN counts USING (d)
+SELECT
+  FORMAT_DATE('%m-%d', days.d) AS label,
+  COALESCE(counts.bars, 0) AS bars,
+  COALESCE(errs.errors, 0) AS errors
+FROM days
+LEFT JOIN counts USING (d)
+LEFT JOIN errs USING (d)
 ORDER BY days.d ASC`;
 
 const LAYER_ORDER = ['external', 'staging', 'intermediate', 'mart'];
 
 type QueryResult = { columns: string[]; rows: Record<string, unknown>[] };
-type SeriesPoint = { label: string; bars: number };
+type SeriesPoint = { label: string; bars: number; errors: number };
 type SchemaMap = Record<string, string[]>;
 type Tab = 'health' | 'sql';
 
@@ -68,6 +94,7 @@ function StepAreaChart({
   const W = 800;
   const H = 200;
   const total = rows ? rows.reduce((acc, r) => acc + r.bars, 0) : 0;
+  const totalErrors = rows ? rows.reduce((acc, r) => acc + r.errors, 0) : 0;
   const maxVal = rows ? Math.max(...rows.map((r) => r.bars), 1) : 1;
   const hovered = rows && hoverIdx !== null ? rows[hoverIdx] : null;
 
@@ -77,9 +104,9 @@ function StepAreaChart({
         <h2 className="text-sm font-semibold tracking-tight">{title}</h2>
         <span className="font-mono text-xs text-muted-foreground">
           {hovered
-            ? `${hovered.label} · ${hovered.bars.toLocaleString()} bars`
+            ? `${hovered.label} · ${hovered.bars.toLocaleString()} bars${hovered.errors > 0 ? ` · ${hovered.errors} err` : ''}`
             : rows
-              ? `${total.toLocaleString()} bars · ${rows.length} pts`
+              ? `${total.toLocaleString()} bars · ${rows.length} pts${totalErrors > 0 ? ` · ${totalErrors} err` : ''}`
               : ''}
         </span>
       </div>
@@ -122,6 +149,19 @@ function StepAreaChart({
                   <line x1={0} y1={yOf(maxVal / 2)} x2={W} y2={yOf(maxVal / 2)} stroke="#f0f0f0" strokeWidth="1" />
                   <path d={stepArea} fill="#e5e5e5" />
                   <path d={stepLine} fill="none" stroke="#a3a3a3" strokeWidth="1" />
+                  {rows.map((r, i) =>
+                    r.errors > 0 ? (
+                      <line
+                        key={`err-${i}`}
+                        x1={(i + 0.5) * stepW}
+                        y1={0}
+                        x2={(i + 0.5) * stepW}
+                        y2={H}
+                        stroke="#dc2626"
+                        strokeWidth="2"
+                      />
+                    ) : null
+                  )}
                   {hoverIdx !== null && (
                     <line
                       x1={(hoverIdx + 0.5) * stepW}
@@ -222,7 +262,11 @@ export default function App() {
           return r.json() as Promise<QueryResult>;
         })
         .then((d) =>
-          d.rows.map((r) => ({ label: String(r.label ?? ''), bars: Number(r.bars ?? 0) }))
+          d.rows.map((r) => ({
+            label: String(r.label ?? ''),
+            bars: Number(r.bars ?? 0),
+            errors: Number(r.errors ?? 0),
+          }))
         );
 
     Promise.all([runSeries(HOURLY_7D_SQL), runSeries(DAILY_7D_SQL)])
