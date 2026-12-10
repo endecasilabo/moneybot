@@ -1,4 +1,14 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  CandlestickSeries,
+  ColorType,
+  HistogramSeries,
+  LineSeries,
+  createChart,
+  type ISeriesPrimitive,
+  type Time,
+  type UTCTimestamp,
+} from 'lightweight-charts';
 import {
   Table,
   TableBody,
@@ -7,14 +17,6 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table';
-
-function Tip({ text }: { text: string }) {
-  return (
-    <span className="invisible absolute left-0 top-full z-50 mt-1 w-64 rounded-md border bg-background p-2 font-sans text-[11px] font-normal normal-case leading-snug tracking-normal text-foreground shadow-md group-hover:visible">
-      {text}
-    </span>
-  );
-}
 
 const DEFAULT_SQL = `SELECT job, status, detail, started_at, finished_at
 FROM ext_run
@@ -130,7 +132,7 @@ const LAYER_ORDER = ['external', 'staging', 'intermediate', 'mart'];
 type QueryResult = { columns: string[]; rows: Record<string, unknown>[] };
 type SeriesPoint = { label: string; bars: number; errors: number };
 type BarPoint = {
-  label: string;
+  time: number;
   open: number;
   high: number;
   low: number;
@@ -138,50 +140,216 @@ type BarPoint = {
   volume: number;
 };
 type SchemaMap = Record<string, string[]>;
+type BarsInterval = '1H' | '1D' | '1W' | '1M';
 type Tab = 'health' | 'bars' | 'sql';
+type Indicator =
+  | 'sma'
+  | 'sma50'
+  | 'sma200'
+  | 'ema'
+  | 'vwap'
+  | 'bb'
+  | 'macd'
+  | 'rsi'
+  | 'stoch'
+  | 'cci'
+  | 'atr'
+  | 'obv'
+  | 'adx';
+type IndicatorState = Record<Indicator, boolean>;
+
+const INDICATORS: { key: Indicator; label: string; tip: string }[] = [
+  {
+    key: 'sma',
+    label: 'SMA20',
+    tip: 'Simple Moving Average (20 bars): short-term average closing price.',
+  },
+  {
+    key: 'sma50',
+    label: 'SMA50',
+    tip: 'Simple Moving Average (50 bars): medium-term trend benchmark.',
+  },
+  {
+    key: 'sma200',
+    label: 'SMA200',
+    tip: 'Simple Moving Average (200 bars): long-term trend benchmark (golden/death cross with SMA50).',
+  },
+  {
+    key: 'ema',
+    label: 'EMA20',
+    tip: 'Exponential Moving Average (20 bars): moving average giving more weight to recent prices.',
+  },
+  {
+    key: 'vwap',
+    label: 'VWAP',
+    tip: 'Volume-Weighted Average Price: cumulative typical price weighted by volume.',
+  },
+  {
+    key: 'bb',
+    label: 'BB (20, 2)',
+    tip: 'Bollinger Bands (20, 2σ): volatility envelope 2 standard deviations above and below SMA20.',
+  },
+  {
+    key: 'rsi',
+    label: 'RSI (14)',
+    tip: 'Relative Strength Index (14): momentum oscillator (0–100). Above 70 = overbought, below 30 = oversold.',
+  },
+  {
+    key: 'stoch',
+    label: 'Stoch (14, 3)',
+    tip: 'Stochastic Oscillator (14, 3): %K and %D (0–100). Above 80 = overbought, below 20 = oversold.',
+  },
+  {
+    key: 'cci',
+    label: 'CCI (20)',
+    tip: 'Commodity Channel Index (20): deviation from mean typical price. Above +100 = overbought, below -100 = oversold.',
+  },
+  {
+    key: 'atr',
+    label: 'ATR (14)',
+    tip: 'Average True Range (14): average price volatility per bar, in price units.',
+  },
+  {
+    key: 'obv',
+    label: 'OBV',
+    tip: 'On-Balance Volume: cumulative volume added on up closes and subtracted on down closes.',
+  },
+  {
+    key: 'adx',
+    label: 'ADX (14)',
+    tip: 'Average Directional Index (14): trend strength (0–100). Above 25 = strong trend.',
+  },
+];
 
 const TICKERS_SQL = `SELECT DISTINCT symbol
-FROM ext_bar
-WHERE timeframe = '1Hour'
-  AND ts >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 7 DAY)
+FROM staging.stg_hourly_bars
+WHERE ts >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 7 DAY)
 ORDER BY symbol`;
 
+// 1H: hourly bars (lookback sliced client-side). 1D: daily bars. 1W/1M: rolled up from daily bars.
+const barsSql = (symbol: string, interval: BarsInterval) => {
+  if (interval === '1H')
+    return `SELECT UNIX_SECONDS(ts) AS time, open, high, low, close, volume
+FROM staging.stg_hourly_bars
+WHERE symbol = '${symbol}'
+  AND ts >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 90 DAY)
+ORDER BY ts ASC`;
+  if (interval === '1D')
+    return `SELECT UNIX_SECONDS(CAST(ts AS TIMESTAMP)) AS time, open, high, low, close, volume
+FROM staging.stg_daily_bars
+WHERE symbol = '${symbol}'
+ORDER BY ts ASC`;
+  const part = interval === '1W' ? 'WEEK(MONDAY)' : 'MONTH';
+  return `WITH d AS (
+  SELECT DATE(ts) AS bar_date, open, high, low, close, volume
+  FROM staging.stg_daily_bars
+  WHERE symbol = '${symbol}'
+),
+g AS (
+  SELECT DATE_TRUNC(bar_date, ${part}) AS bucket,
+    ARRAY_AGG(open ORDER BY bar_date LIMIT 1)[OFFSET(0)] AS open,
+    MAX(high) AS high,
+    MIN(low) AS low,
+    ARRAY_AGG(close ORDER BY bar_date DESC LIMIT 1)[OFFSET(0)] AS close,
+    SUM(volume) AS volume
+  FROM d
+  GROUP BY bucket
+)
+SELECT UNIX_SECONDS(CAST(bucket AS TIMESTAMP)) AS time, open, high, low, close, volume
+FROM g
+ORDER BY time`;
+};
+
+const fmtMillions = (v: number) => `${(v / 1e6).toFixed(2)}M`;
+
 function CandlestickChart({
-  ticker,
-  days,
   rows,
   error,
+  intraday,
+  indicators,
+  onToggleMacd,
 }: {
-  ticker: string;
-  days: number;
   rows: BarPoint[] | null;
   error: string;
+  intraday: boolean;
+  indicators: IndicatorState;
+  onToggleMacd: () => void;
 }) {
-  const [hoverIdx, setHoverIdx] = useState<number | null>(null);
+  const containerRef = useRef<HTMLDivElement | null>(null);
 
-  const W = 960;
-  const H = 320;
-  const PRICE_H = 240;
-  const VOL_TOP = 256;
-  const VOL_H = H - VOL_TOP;
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el || !rows || rows.length === 0) return;
 
-  const hovered = rows && hoverIdx !== null ? rows[hoverIdx] : null;
-  const last = rows && rows.length > 0 ? rows[rows.length - 1] : null;
+    const chart = createChart(el, {
+      width: el.clientWidth,
+      height: el.clientHeight || 520,
+      layout: {
+        background: { type: ColorType.Solid, color: '#ffffff' },
+        textColor: '#525252',
+        attributionLogo: false,
+      },
+      grid: {
+        vertLines: { color: '#f5f5f5' },
+        horzLines: { color: '#f5f5f5' },
+      },
+      timeScale: {
+        timeVisible: intraday,
+        secondsVisible: false,
+        borderColor: '#e5e5e5',
+      },
+      leftPriceScale: {
+        visible: true,
+        borderColor: '#e5e5e5',
+        minimumWidth: 82,
+      },
+      rightPriceScale: {
+        borderColor: '#e5e5e5',
+      },
+    });
 
-  const period = 20;
-  const sma: number[] = [];
-  const ema: number[] = [];
-  const bbUpper: number[] = [];
-  const bbLower: number[] = [];
-  const rsi: number[] = [];
-  const macdLine: number[] = [];
-  const macdSignal: number[] = [];
-  const macdHist: number[] = [];
-  const atr: number[] = [];
-  const obv: number[] = [];
-  const adx: number[] = [];
+    const candles = chart.addSeries(CandlestickSeries, {
+      upColor: '#16a34a',
+      downColor: '#dc2626',
+      borderVisible: false,
+      wickUpColor: '#16a34a',
+      wickDownColor: '#dc2626',
+    });
 
-  if (rows && rows.length > 0) {
+    const volume = chart.addSeries(HistogramSeries, {
+      priceFormat: { type: 'custom', formatter: fmtMillions, minMove: 1 },
+      priceScaleId: '',
+    });
+    volume.priceScale().applyOptions({
+      scaleMargins: { top: 0.72, bottom: 0 },
+    });
+
+    // Deduplicate timestamps in ascending order as required by lightweight-charts
+    const byTime = new Map<number, BarPoint>();
+    for (const r of rows) byTime.set(r.time, r);
+    const ordered = [...byTime.values()].sort((a, b) => a.time - b.time);
+
+    candles.setData(
+      ordered.map((r) => ({
+        time: r.time as UTCTimestamp,
+        open: r.open,
+        high: r.high,
+        low: r.low,
+        close: r.close,
+      })),
+    );
+    volume.setData(
+      ordered.map((r) => ({
+        time: r.time as UTCTimestamp,
+        value: r.volume,
+        color:
+          r.close >= r.open
+            ? 'rgba(22, 163, 74, 0.55)'
+            : 'rgba(220, 38, 38, 0.55)',
+      })),
+    );
+
+    // MACD(12, 26, 9) in pane 1
     const calcEma = (vals: number[], p: number) => {
       const k = 2 / (p + 1);
       const out: number[] = [];
@@ -190,618 +358,494 @@ function CandlestickChart({
       }
       return out;
     };
+    const closes = ordered.map((r) => r.close);
 
-    const closes = rows.map((r) => r.close);
-    let sum = 0;
-    for (let i = 0; i < closes.length; i++) {
-      sum += closes[i];
-      if (i >= period) sum -= closes[i - period];
-      const winLen = Math.min(i + 1, period);
-      const mean = sum / winLen;
-      sma.push(mean);
-      let sq = 0;
-      for (let j = i - winLen + 1; j <= i; j++) {
-        const d = closes[j] - mean;
-        sq += d * d;
+    // Overlays on left Y axis over main pane
+    const period20 = 20;
+    if (indicators.sma || indicators.bb) {
+      let smaSum = 0;
+      const smaData: { time: UTCTimestamp; value: number }[] = [];
+      const bbUp: { time: UTCTimestamp; value: number }[] = [];
+      const bbLo: { time: UTCTimestamp; value: number }[] = [];
+      for (let i = 0; i < ordered.length; i++) {
+        smaSum += closes[i];
+        if (i >= period20) smaSum -= closes[i - period20];
+        const winLen = Math.min(i + 1, period20);
+        const mean = smaSum / winLen;
+        const t = ordered[i].time as UTCTimestamp;
+        smaData.push({ time: t, value: mean });
+        if (indicators.bb) {
+          let sq = 0;
+          for (let j = i - winLen + 1; j <= i; j++) {
+            const d = closes[j] - mean;
+            sq += d * d;
+          }
+          const std = Math.sqrt(sq / winLen);
+          bbUp.push({ time: t, value: mean + 2 * std });
+          bbLo.push({ time: t, value: mean - 2 * std });
+        }
       }
-      const std = Math.sqrt(sq / winLen);
-      bbUpper.push(mean + 2 * std);
-      bbLower.push(mean - 2 * std);
-    }
-    ema.push(...calcEma(closes, period));
-
-    // RSI(14) with Wilder smoothing
-    const rsiP = 14;
-    let avgGain = 0;
-    let avgLoss = 0;
-    rsi.push(50);
-    for (let i = 1; i < closes.length; i++) {
-      const diff = closes[i] - closes[i - 1];
-      const gain = Math.max(diff, 0);
-      const loss = Math.max(-diff, 0);
-      if (i <= rsiP) {
-        avgGain = (avgGain * (i - 1) + gain) / i;
-        avgLoss = (avgLoss * (i - 1) + loss) / i;
-      } else {
-        avgGain = (avgGain * (rsiP - 1) + gain) / rsiP;
-        avgLoss = (avgLoss * (rsiP - 1) + loss) / rsiP;
+      if (indicators.sma) {
+        const smaLine = chart.addSeries(LineSeries, {
+          color: '#0a0a0a',
+          lineWidth: 1,
+          priceLineVisible: false,
+        });
+        smaLine.setData(smaData);
       }
-      rsi.push(avgLoss === 0 ? 100 : 100 - 100 / (1 + avgGain / avgLoss));
+      if (indicators.bb) {
+        const upLine = chart.addSeries(LineSeries, {
+          color: '#737373',
+          lineWidth: 1,
+          lineStyle: 2,
+          priceLineVisible: false,
+        });
+        const loLine = chart.addSeries(LineSeries, {
+          color: '#737373',
+          lineWidth: 1,
+          lineStyle: 2,
+          priceLineVisible: false,
+        });
+        upLine.setData(bbUp);
+        loLine.setData(bbLo);
+        const bbShade: ISeriesPrimitive<Time> = {
+          paneViews: () => [
+            {
+              zOrder: () => 'bottom',
+              renderer: () => ({
+                draw: (target) => {
+                  target.useBitmapCoordinateSpace(
+                    ({ context, horizontalPixelRatio, verticalPixelRatio }) => {
+                      const ts = chart.timeScale();
+                      const pts: { x: number; y1: number; y2: number }[] = [];
+                      for (let i = 0; i < bbUp.length; i++) {
+                        const x = ts.timeToCoordinate(bbUp[i].time);
+                        const y1 = upLine.priceToCoordinate(bbUp[i].value);
+                        const y2 = upLine.priceToCoordinate(bbLo[i].value);
+                        if (x !== null && y1 !== null && y2 !== null) {
+                          pts.push({
+                            x: x * horizontalPixelRatio,
+                            y1: y1 * verticalPixelRatio,
+                            y2: y2 * verticalPixelRatio,
+                          });
+                        }
+                      }
+                      if (pts.length < 2) return;
+                      context.save();
+                      context.beginPath();
+                      context.moveTo(pts[0].x, pts[0].y1);
+                      for (let i = 1; i < pts.length; i++)
+                        context.lineTo(pts[i].x, pts[i].y1);
+                      for (let i = pts.length - 1; i >= 0; i--)
+                        context.lineTo(pts[i].x, pts[i].y2);
+                      context.closePath();
+                      context.fillStyle = 'rgba(115, 115, 115, 0.12)';
+                      context.fill();
+                      context.restore();
+                    },
+                  );
+                },
+              }),
+            },
+          ],
+        };
+        upLine.attachPrimitive(bbShade);
+      }
     }
 
-    // MACD(12, 26, 9)
-    const ema12 = calcEma(closes, 12);
-    const ema26 = calcEma(closes, 26);
-    for (let i = 0; i < closes.length; i++) macdLine.push(ema12[i] - ema26[i]);
-    macdSignal.push(...calcEma(macdLine, 9));
-    for (let i = 0; i < closes.length; i++) macdHist.push(macdLine[i] - macdSignal[i]);
-
-    // ATR(14) with Wilder smoothing
-    const atrP = 14;
-    for (let i = 0; i < rows.length; i++) {
-      const tr =
-        i === 0
-          ? rows[i].high - rows[i].low
-          : Math.max(
-              rows[i].high - rows[i].low,
-              Math.abs(rows[i].high - rows[i - 1].close),
-              Math.abs(rows[i].low - rows[i - 1].close)
-            );
-      if (i === 0) atr.push(tr);
-      else if (i < atrP) atr.push((atr[i - 1] * i + tr) / (i + 1));
-      else atr.push((atr[i - 1] * (atrP - 1) + tr) / atrP);
-    }
-
-    // OBV
-    for (let i = 0; i < rows.length; i++) {
-      if (i === 0) obv.push(0);
-      else if (rows[i].close > rows[i - 1].close) obv.push(obv[i - 1] + rows[i].volume);
-      else if (rows[i].close < rows[i - 1].close) obv.push(obv[i - 1] - rows[i].volume);
-      else obv.push(obv[i - 1]);
-    }
-
-    // ADX(14) with Wilder smoothing
-    const adxP = 14;
-    let sTr = 0;
-    let sPlus = 0;
-    let sMinus = 0;
-    adx.push(0);
-    for (let i = 1; i < rows.length; i++) {
-      const upMove = rows[i].high - rows[i - 1].high;
-      const downMove = rows[i - 1].low - rows[i].low;
-      const plusDm = upMove > downMove && upMove > 0 ? upMove : 0;
-      const minusDm = downMove > upMove && downMove > 0 ? downMove : 0;
-      const tr = Math.max(
-        rows[i].high - rows[i].low,
-        Math.abs(rows[i].high - rows[i - 1].close),
-        Math.abs(rows[i].low - rows[i - 1].close)
+    if (indicators.ema) {
+      const ema20 = calcEma(closes, period20);
+      const emaLine = chart.addSeries(LineSeries, {
+        color: '#2563eb',
+        lineWidth: 1,
+        priceLineVisible: false,
+      });
+      emaLine.setData(
+        ordered.map((r, i) => ({
+          time: r.time as UTCTimestamp,
+          value: ema20[i],
+        })),
       );
-      if (i <= adxP) {
-        sTr += tr;
-        sPlus += plusDm;
-        sMinus += minusDm;
-      } else {
-        sTr = sTr - sTr / adxP + tr;
-        sPlus = sPlus - sPlus / adxP + plusDm;
-        sMinus = sMinus - sMinus / adxP + minusDm;
-      }
-      const pDi = sTr > 0 ? (100 * sPlus) / sTr : 0;
-      const mDi = sTr > 0 ? (100 * sMinus) / sTr : 0;
-      const dx = pDi + mDi > 0 ? (100 * Math.abs(pDi - mDi)) / (pDi + mDi) : 0;
-      adx.push(i <= adxP ? dx : (adx[i - 1] * (adxP - 1) + dx) / adxP);
     }
-  }
+
+    if (indicators.macd) {
+      const ema12 = calcEma(closes, 12);
+      const ema26 = calcEma(closes, 26);
+      const macdVals = closes.map((_, i) => ema12[i] - ema26[i]);
+      const signalVals = calcEma(macdVals, 9);
+
+      const macdHist = chart.addSeries(
+        HistogramSeries,
+        { priceLineVisible: false },
+        1,
+      );
+      const macdLine = chart.addSeries(
+        LineSeries,
+        { color: '#0a0a0a', lineWidth: 1, priceLineVisible: false },
+        1,
+      );
+      const macdSignal = chart.addSeries(
+        LineSeries,
+        { color: '#2563eb', lineWidth: 1, priceLineVisible: false },
+        1,
+      );
+
+      macdHist.setData(
+        ordered.map((r, i) => {
+          const v = macdVals[i] - signalVals[i];
+          return {
+            time: r.time as UTCTimestamp,
+            value: v,
+            color:
+              v >= 0 ? 'rgba(22, 163, 74, 0.45)' : 'rgba(220, 38, 38, 0.45)',
+          };
+        }),
+      );
+      macdLine.setData(
+        ordered.map((r, i) => ({
+          time: r.time as UTCTimestamp,
+          value: macdVals[i],
+        })),
+      );
+      macdSignal.setData(
+        ordered.map((r, i) => ({
+          time: r.time as UTCTimestamp,
+          value: signalVals[i],
+        })),
+      );
+      chart.panes()[1]?.setHeight(110);
+    }
+
+    if (indicators.rsi) {
+      const rsiP = 14;
+      let avgGain = 0;
+      let avgLoss = 0;
+      const rsiData = ordered.map((r, i) => {
+        if (i === 0) return { time: r.time as UTCTimestamp, value: 50 };
+        const diff = closes[i] - closes[i - 1];
+        const gain = Math.max(diff, 0);
+        const loss = Math.max(-diff, 0);
+        if (i <= rsiP) {
+          avgGain = (avgGain * (i - 1) + gain) / i;
+          avgLoss = (avgLoss * (i - 1) + loss) / i;
+        } else {
+          avgGain = (avgGain * (rsiP - 1) + gain) / rsiP;
+          avgLoss = (avgLoss * (rsiP - 1) + loss) / rsiP;
+        }
+        const val = avgLoss === 0 ? 100 : 100 - 100 / (1 + avgGain / avgLoss);
+        return { time: r.time as UTCTimestamp, value: val };
+      });
+      const rsiLine = chart.addSeries(LineSeries, {
+        color: '#9333ea',
+        lineWidth: 1,
+        priceScaleId: 'left',
+        priceLineVisible: false,
+      });
+      rsiLine.setData(rsiData);
+      rsiLine.createPriceLine({
+        price: 70,
+        color: '#d4d4d4',
+        lineWidth: 1,
+        lineStyle: 2,
+        axisLabelVisible: true,
+      });
+      rsiLine.createPriceLine({
+        price: 30,
+        color: '#d4d4d4',
+        lineWidth: 1,
+        lineStyle: 2,
+        axisLabelVisible: true,
+      });
+    }
+
+    if (indicators.atr) {
+      const atrP = 14;
+      const atrVals: number[] = [];
+      const atrData = ordered.map((r, i) => {
+        const tr =
+          i === 0
+            ? r.high - r.low
+            : Math.max(
+                r.high - r.low,
+                Math.abs(r.high - ordered[i - 1].close),
+                Math.abs(r.low - ordered[i - 1].close),
+              );
+        const val =
+          i === 0
+            ? tr
+            : i < atrP
+              ? (atrVals[i - 1] * i + tr) / (i + 1)
+              : (atrVals[i - 1] * (atrP - 1) + tr) / atrP;
+        atrVals.push(val);
+        return { time: r.time as UTCTimestamp, value: val };
+      });
+      const atrLine = chart.addSeries(LineSeries, {
+        color: '#d97706',
+        lineWidth: 1,
+        priceScaleId: 'left',
+        priceLineVisible: false,
+      });
+      atrLine.setData(atrData);
+    }
+
+    if (indicators.obv) {
+      let acc = 0;
+      const obvData = ordered.map((r, i) => {
+        if (i > 0) {
+          if (r.close > ordered[i - 1].close) acc += r.volume;
+          else if (r.close < ordered[i - 1].close) acc -= r.volume;
+        }
+        return { time: r.time as UTCTimestamp, value: acc };
+      });
+      const obvLine = chart.addSeries(LineSeries, {
+        color: '#7c3aed',
+        lineWidth: 1,
+        priceScaleId: 'left',
+        priceLineVisible: false,
+        priceFormat: { type: 'custom', formatter: fmtMillions, minMove: 1 },
+      });
+      obvLine.setData(obvData);
+    }
+
+    if (indicators.adx) {
+      const adxP = 14;
+      let sTr = 0;
+      let sPlus = 0;
+      let sMinus = 0;
+      const adxVals: number[] = [];
+      const adxData = ordered.map((r, i) => {
+        if (i === 0) {
+          adxVals.push(0);
+          return { time: r.time as UTCTimestamp, value: 0 };
+        }
+        const upMove = r.high - ordered[i - 1].high;
+        const downMove = ordered[i - 1].low - r.low;
+        const plusDm = upMove > downMove && upMove > 0 ? upMove : 0;
+        const minusDm = downMove > upMove && downMove > 0 ? downMove : 0;
+        const tr = Math.max(
+          r.high - r.low,
+          Math.abs(r.high - ordered[i - 1].close),
+          Math.abs(r.low - ordered[i - 1].close),
+        );
+        if (i <= adxP) {
+          sTr += tr;
+          sPlus += plusDm;
+          sMinus += minusDm;
+        } else {
+          sTr = sTr - sTr / adxP + tr;
+          sPlus = sPlus - sPlus / adxP + plusDm;
+          sMinus = sMinus - sMinus / adxP + minusDm;
+        }
+        const pDi = sTr > 0 ? (100 * sPlus) / sTr : 0;
+        const mDi = sTr > 0 ? (100 * sMinus) / sTr : 0;
+        const dx =
+          pDi + mDi > 0 ? (100 * Math.abs(pDi - mDi)) / (pDi + mDi) : 0;
+        const val = i <= adxP ? dx : (adxVals[i - 1] * (adxP - 1) + dx) / adxP;
+        adxVals.push(val);
+        return { time: r.time as UTCTimestamp, value: val };
+      });
+      const adxLine = chart.addSeries(LineSeries, {
+        color: '#0d9488',
+        lineWidth: 1,
+        priceScaleId: 'left',
+        priceLineVisible: false,
+      });
+      adxLine.setData(adxData);
+      adxLine.createPriceLine({
+        price: 25,
+        color: '#d4d4d4',
+        lineWidth: 1,
+        lineStyle: 2,
+        axisLabelVisible: true,
+      });
+    }
+
+    const addSma = (period: number, color: string) => {
+      let sum = 0;
+      const data: { time: UTCTimestamp; value: number }[] = [];
+      for (let i = 0; i < ordered.length; i++) {
+        sum += closes[i];
+        if (i >= period) sum -= closes[i - period];
+        data.push({
+          time: ordered[i].time as UTCTimestamp,
+          value: sum / Math.min(i + 1, period),
+        });
+      }
+      const line = chart.addSeries(LineSeries, {
+        color,
+        lineWidth: 1,
+        priceLineVisible: false,
+      });
+      line.setData(data);
+    };
+    if (indicators.sma50) addSma(50, '#d97706');
+    if (indicators.sma200) addSma(200, '#dc2626');
+
+    if (indicators.vwap) {
+      let cumPV = 0;
+      let cumV = 0;
+      const vwapData: { time: UTCTimestamp; value: number }[] = [];
+      for (let i = 0; i < ordered.length; i++) {
+        const tp = (ordered[i].high + ordered[i].low + ordered[i].close) / 3;
+        cumPV += tp * ordered[i].volume;
+        cumV += ordered[i].volume;
+        vwapData.push({
+          time: ordered[i].time as UTCTimestamp,
+          value: cumV > 0 ? cumPV / cumV : tp,
+        });
+      }
+      const vwapLine = chart.addSeries(LineSeries, {
+        color: '#7c3aed',
+        lineWidth: 1,
+        lineStyle: 2,
+        priceLineVisible: false,
+      });
+      vwapLine.setData(vwapData);
+    }
+
+    if (indicators.stoch) {
+      const kVals: number[] = [];
+      const kData: { time: UTCTimestamp; value: number }[] = [];
+      const dData: { time: UTCTimestamp; value: number }[] = [];
+      for (let i = 0; i < ordered.length; i++) {
+        const start = Math.max(0, i - 13);
+        let hi = -Infinity;
+        let lo = Infinity;
+        for (let j = start; j <= i; j++) {
+          if (ordered[j].high > hi) hi = ordered[j].high;
+          if (ordered[j].low < lo) lo = ordered[j].low;
+        }
+        const k = hi === lo ? 50 : ((closes[i] - lo) / (hi - lo)) * 100;
+        kVals.push(k);
+        const t = ordered[i].time as UTCTimestamp;
+        kData.push({ time: t, value: k });
+        const dStart = Math.max(0, i - 2);
+        let dSum = 0;
+        for (let j = dStart; j <= i; j++) dSum += kVals[j];
+        dData.push({ time: t, value: dSum / (i - dStart + 1) });
+      }
+      const kLine = chart.addSeries(LineSeries, {
+        color: '#2563eb',
+        lineWidth: 1,
+        priceScaleId: 'left',
+        priceLineVisible: false,
+      });
+      const dLine = chart.addSeries(LineSeries, {
+        color: '#ea580c',
+        lineWidth: 1,
+        priceScaleId: 'left',
+        priceLineVisible: false,
+      });
+      kLine.setData(kData);
+      dLine.setData(dData);
+      kLine.createPriceLine({
+        price: 80,
+        color: '#d4d4d4',
+        lineWidth: 1,
+        lineStyle: 2,
+        axisLabelVisible: true,
+      });
+      kLine.createPriceLine({
+        price: 20,
+        color: '#d4d4d4',
+        lineWidth: 1,
+        lineStyle: 2,
+        axisLabelVisible: true,
+      });
+    }
+
+    if (indicators.cci) {
+      const tps = ordered.map((r) => (r.high + r.low + r.close) / 3);
+      const cciData: { time: UTCTimestamp; value: number }[] = [];
+      for (let i = 0; i < ordered.length; i++) {
+        const start = Math.max(0, i - 19);
+        const len = i - start + 1;
+        let mean = 0;
+        for (let j = start; j <= i; j++) mean += tps[j];
+        mean /= len;
+        let mad = 0;
+        for (let j = start; j <= i; j++) mad += Math.abs(tps[j] - mean);
+        mad /= len;
+        cciData.push({
+          time: ordered[i].time as UTCTimestamp,
+          value: mad === 0 ? 0 : (tps[i] - mean) / (0.015 * mad),
+        });
+      }
+      const cciLine = chart.addSeries(LineSeries, {
+        color: '#0891b2',
+        lineWidth: 1,
+        priceScaleId: 'left',
+        priceLineVisible: false,
+      });
+      cciLine.setData(cciData);
+      cciLine.createPriceLine({
+        price: 100,
+        color: '#d4d4d4',
+        lineWidth: 1,
+        lineStyle: 2,
+        axisLabelVisible: true,
+      });
+      cciLine.createPriceLine({
+        price: -100,
+        color: '#d4d4d4',
+        lineWidth: 1,
+        lineStyle: 2,
+        axisLabelVisible: true,
+      });
+    }
+
+    chart.timeScale().fitContent();
+
+    const ro = new ResizeObserver(() => {
+      if (containerRef.current) {
+        chart.applyOptions({
+          width: containerRef.current.clientWidth,
+          height: containerRef.current.clientHeight,
+        });
+      }
+    });
+    ro.observe(el);
+
+    return () => {
+      ro.disconnect();
+      chart.remove();
+    };
+  }, [rows, indicators, intraday]);
 
   return (
-    <div className="space-y-2">
-      <div className="flex items-baseline justify-between gap-4">
-        <div className="flex items-center gap-3">
-          <span className="flex items-center gap-2 font-mono text-[10px] text-muted-foreground">
-            <span className="group relative inline-flex cursor-help items-center gap-1">
-              <span className="inline-block h-0.5 w-3 bg-[#0a0a0a]" />
-              SMA20
-              <Tip text="Simple Moving Average (20 bars): average closing price over the last 20 periods." />
+    <div className="relative flex min-h-0 flex-1 flex-col rounded-lg border p-3">
+      {error && <p className="text-sm text-destructive">{error}</p>}
+      {!rows && !error && (
+        <p className="text-sm text-muted-foreground">Loading...</p>
+      )}
+      {rows && rows.length === 0 && (
+        <p className="text-sm text-muted-foreground">No bars in this window.</p>
+      )}
+      {rows && rows.length > 0 && (
+        <>
+          <div ref={containerRef} className="min-h-0 w-full flex-1" />
+          <button
+            type="button"
+            onClick={onToggleMacd}
+            className={`group absolute bottom-10 left-20 z-20 inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-[10px] backdrop-blur-sm transition-colors ${
+              indicators.macd
+                ? 'border-border bg-background/85 text-foreground hover:bg-muted'
+                : 'border-dashed border-border bg-background/70 text-muted-foreground hover:text-foreground'
+            }`}
+          >
+            <span
+              className={`h-1.5 w-1.5 rounded-full ${
+                indicators.macd ? 'bg-foreground' : 'bg-muted-foreground/40'
+              }`}
+            />
+            MACD
+            <span className="pointer-events-none invisible absolute bottom-full left-0 z-50 mb-1.5 w-60 rounded-md border bg-background p-2 text-left font-sans text-[11px] font-normal leading-snug text-foreground shadow-md group-hover:visible">
+              Moving Average Convergence Divergence (12, 26, 9): EMA12 minus
+              EMA26, with a 9-period signal line and histogram.
             </span>
-            <span className="group relative inline-flex cursor-help items-center gap-1">
-              <span className="inline-block h-0.5 w-3 bg-[#2563eb]" />
-              EMA20
-              <Tip text="Exponential Moving Average (20 bars): moving average giving more weight to recent prices." />
-            </span>
-            <span className="group relative inline-flex cursor-help items-center gap-1">
-              <span className="inline-block h-0.5 w-3 border-t border-dashed border-[#a3a3a3]" />
-              BB(20,2)
-              <Tip text="Bollinger Bands (20, 2σ): volatility envelope 2 standard deviations above and below SMA20." />
-            </span>
-          </span>
-        </div>
-        <span className="font-mono text-xs tabular-nums whitespace-pre text-muted-foreground">
-          {hovered && hoverIdx !== null
-            ? `${hovered.label} · O ${hovered.open.toFixed(2).padStart(7)} H ${hovered.high.toFixed(2).padStart(7)} L ${hovered.low.toFixed(2).padStart(7)} C ${hovered.close.toFixed(2).padStart(7)} · SMA ${sma[hoverIdx].toFixed(2).padStart(7)} · EMA ${ema[hoverIdx].toFixed(2).padStart(7)} · RSI ${rsi[hoverIdx].toFixed(1).padStart(5)} · MACD ${macdLine[hoverIdx].toFixed(2).padStart(6)} · Vol ${String(Math.round(hovered.volume)).padStart(9)}`
-            : last
-              ? `Close ${last.close.toFixed(2)} · ${rows!.length} bars`
-              : ''}
-        </span>
-      </div>
-
-      <div className="rounded-lg border p-4">
-        {error && <p className="text-sm text-destructive">{error}</p>}
-        {!rows && !error && <p className="text-sm text-muted-foreground">Loading...</p>}
-        {rows && rows.length === 0 && (
-          <p className="text-sm text-muted-foreground">No bars in the last 7 days.</p>
-        )}
-        {rows && rows.length > 0 && (() => {
-          const n = rows.length;
-          const stepW = W / n;
-          const bodyW = Math.max(1.5, stepW * 0.62);
-          const minLow = Math.min(...rows.map((r) => r.low), ...bbLower);
-          const maxHigh = Math.max(...rows.map((r) => r.high), ...bbUpper);
-          const span = Math.max(maxHigh - minLow, 0.01);
-          const maxVol = Math.max(...rows.map((r) => r.volume), 1);
-          const yPrice = (v: number) => 8 + ((maxHigh - v) / span) * (PRICE_H - 16);
-          const xTicks = [0, 0.25, 0.5, 0.75, 1].map((t) =>
-            rows[Math.min(n - 1, Math.round(t * (n - 1)))].label
-          );
-
-          const maxMacd = Math.max(
-            ...macdLine.map(Math.abs),
-            ...macdSignal.map(Math.abs),
-            ...macdHist.map(Math.abs),
-            0.01
-          );
-          const maxAtr = Math.max(...atr, 0.01);
-          const minObv = Math.min(...obv);
-          const maxObv = Math.max(...obv);
-          const obvSpan = Math.max(maxObv - minObv, 1);
-          const SUB_H = 64;
-          const yRsi = (v: number) => 4 + ((100 - v) / 100) * (SUB_H - 8);
-          const yMacd = (v: number) => SUB_H / 2 - (v / maxMacd) * (SUB_H / 2 - 6);
-          const yAtr = (v: number) => SUB_H - 4 - (v / maxAtr) * (SUB_H - 8);
-          const yObv = (v: number) => SUB_H - 4 - ((v - minObv) / obvSpan) * (SUB_H - 8);
-          const yAdx = (v: number) => 4 + ((100 - v) / 100) * (SUB_H - 8);
-          const fmtCompact = (v: number) => {
-            const abs = Math.abs(v);
-            if (abs >= 1e6) return `${(v / 1e6).toFixed(1)}M`;
-            if (abs >= 1e3) return `${(v / 1e3).toFixed(0)}k`;
-            return String(Math.round(v));
-          };
-
-          return (
-            <div className="space-y-2">
-              <div className="flex gap-2">
-                <div className="flex h-56 flex-col justify-between pb-10 text-right font-mono text-[10px] text-muted-foreground">
-                  <span>{maxHigh.toFixed(2)}</span>
-                  <span>{((maxHigh + minLow) / 2).toFixed(2)}</span>
-                  <span>{minLow.toFixed(2)}</span>
-                </div>
-                <div className="min-w-0 flex-1 space-y-1">
-                  <svg
-                    role="img"
-                    aria-label={`${ticker} hourly bars, last ${days} days`}
-                    viewBox={`0 0 ${W} ${H}`}
-                    preserveAspectRatio="none"
-                    className="h-56 w-full border-b"
-                    onMouseLeave={() => setHoverIdx(null)}
-                  >
-                    <line x1={0} y1={8} x2={W} y2={8} stroke="#f0f0f0" strokeWidth="1" />
-                    <line x1={0} y1={PRICE_H / 2} x2={W} y2={PRICE_H / 2} stroke="#f0f0f0" strokeWidth="1" />
-                    <line x1={0} y1={PRICE_H - 8} x2={W} y2={PRICE_H - 8} stroke="#f0f0f0" strokeWidth="1" />
-                    <polygon
-                      fill="rgba(115, 115, 115, 0.08)"
-                      points={[
-                        ...bbUpper.map((v, i) => `${(i + 0.5) * stepW},${yPrice(v)}`),
-                        ...bbLower
-                          .map((v, i) => `${(i + 0.5) * stepW},${yPrice(v)}`)
-                          .reverse(),
-                      ].join(' ')}
-                    />
-                    <polyline
-                      fill="none"
-                      stroke="#a3a3a3"
-                      strokeWidth="1"
-                      strokeDasharray="3 3"
-                      points={bbUpper.map((v, i) => `${(i + 0.5) * stepW},${yPrice(v)}`).join(' ')}
-                    />
-                    <polyline
-                      fill="none"
-                      stroke="#a3a3a3"
-                      strokeWidth="1"
-                      strokeDasharray="3 3"
-                      points={bbLower.map((v, i) => `${(i + 0.5) * stepW},${yPrice(v)}`).join(' ')}
-                    />
-                    {rows.map((r, i) => {
-                      const cx = (i + 0.5) * stepW;
-                      const up = r.close >= r.open;
-                      const color = up ? '#16a34a' : '#dc2626';
-                      const yTop = yPrice(Math.max(r.open, r.close));
-                      const yBot = yPrice(Math.min(r.open, r.close));
-                      const vh = (r.volume / maxVol) * VOL_H;
-                      return (
-                        <g key={i}>
-                          <rect
-                            x={cx - bodyW / 2}
-                            y={H - vh}
-                            width={bodyW}
-                            height={Math.max(vh, 0.5)}
-                            fill="#e5e5e5"
-                          />
-                          <line
-                            x1={cx}
-                            y1={yPrice(r.high)}
-                            x2={cx}
-                            y2={yPrice(r.low)}
-                            stroke={color}
-                            strokeWidth="1"
-                          />
-                          <rect
-                            x={cx - bodyW / 2}
-                            y={yTop}
-                            width={bodyW}
-                            height={Math.max(yBot - yTop, 1)}
-                            fill={color}
-                          />
-                        </g>
-                      );
-                    })}
-                    <polyline
-                      fill="none"
-                      stroke="#0a0a0a"
-                      strokeWidth="1.25"
-                      points={sma.map((v, i) => `${(i + 0.5) * stepW},${yPrice(v)}`).join(' ')}
-                    />
-                    <polyline
-                      fill="none"
-                      stroke="#2563eb"
-                      strokeWidth="1.25"
-                      points={ema.map((v, i) => `${(i + 0.5) * stepW},${yPrice(v)}`).join(' ')}
-                    />
-                    {hoverIdx !== null && (
-                      <line
-                        x1={(hoverIdx + 0.5) * stepW}
-                        y1={0}
-                        x2={(hoverIdx + 0.5) * stepW}
-                        y2={H}
-                        stroke="#0a0a0a"
-                        strokeWidth="1"
-                        strokeDasharray="3 3"
-                      />
-                    )}
-                    {rows.map((_, i) => (
-                      <rect
-                        key={i}
-                        x={i * stepW}
-                        y={0}
-                        width={stepW}
-                        height={H}
-                        fill="transparent"
-                        onMouseEnter={() => setHoverIdx(i)}
-                      />
-                    ))}
-                  </svg>
-                </div>
-              </div>
-
-              <div className="space-y-1">
-                <div className="flex items-center justify-between font-mono text-[10px] text-muted-foreground">
-                  <span className="group relative cursor-help">
-                    RSI (14)
-                    <Tip text="Relative Strength Index (14): momentum oscillator (0–100). Above 70 = overbought, below 30 = oversold." />
-                  </span>
-                  <span>
-                    {hoverIdx !== null
-                      ? rsi[hoverIdx].toFixed(1)
-                      : rsi[rsi.length - 1].toFixed(1)}
-                  </span>
-                </div>
-                <div className="flex gap-2">
-                  <div className="flex h-14 w-10 flex-col justify-between text-right font-mono text-[10px] text-muted-foreground">
-                    <span>70</span>
-                    <span>30</span>
-                  </div>
-                  <svg
-                    viewBox={`0 0 ${W} ${SUB_H}`}
-                    preserveAspectRatio="none"
-                    className="h-14 min-w-0 flex-1 border-b"
-                    onMouseLeave={() => setHoverIdx(null)}
-                  >
-                    <line x1={0} y1={yRsi(70)} x2={W} y2={yRsi(70)} stroke="#e5e5e5" strokeDasharray="3 3" />
-                    <line x1={0} y1={yRsi(30)} x2={W} y2={yRsi(30)} stroke="#e5e5e5" strokeDasharray="3 3" />
-                    <polyline
-                      fill="none"
-                      stroke="#0a0a0a"
-                      strokeWidth="1.25"
-                      points={rsi.map((v, i) => `${(i + 0.5) * stepW},${yRsi(v)}`).join(' ')}
-                    />
-                    {hoverIdx !== null && (
-                      <line
-                        x1={(hoverIdx + 0.5) * stepW}
-                        y1={0}
-                        x2={(hoverIdx + 0.5) * stepW}
-                        y2={SUB_H}
-                        stroke="#0a0a0a"
-                        strokeWidth="1"
-                        strokeDasharray="3 3"
-                      />
-                    )}
-                    {rows.map((_, i) => (
-                      <rect
-                        key={i}
-                        x={i * stepW}
-                        y={0}
-                        width={stepW}
-                        height={SUB_H}
-                        fill="transparent"
-                        onMouseEnter={() => setHoverIdx(i)}
-                      />
-                    ))}
-                  </svg>
-                </div>
-              </div>
-
-              <div className="space-y-1">
-                <div className="flex items-center justify-between font-mono text-[10px] text-muted-foreground">
-                  <span className="flex items-center gap-2">
-                    <span className="group relative cursor-help">
-                      MACD (12, 26, 9)
-                      <Tip text="Moving Average Convergence Divergence: EMA12 minus EMA26, with a 9-period signal line and histogram." />
-                    </span>
-                    <span className="inline-flex items-center gap-1">
-                      <span className="inline-block h-0.5 w-3 bg-[#0a0a0a]" />
-                      MACD
-                    </span>
-                    <span className="inline-flex items-center gap-1">
-                      <span className="inline-block h-0.5 w-3 bg-[#2563eb]" />
-                      Signal
-                    </span>
-                  </span>
-                  <span>
-                    {hoverIdx !== null
-                      ? `${macdLine[hoverIdx].toFixed(2)} / ${macdSignal[hoverIdx].toFixed(2)}`
-                      : `${macdLine[macdLine.length - 1].toFixed(2)} / ${macdSignal[macdSignal.length - 1].toFixed(2)}`}
-                  </span>
-                </div>
-                <div className="flex gap-2">
-                  <div className="flex h-14 w-10 flex-col justify-between text-right font-mono text-[10px] text-muted-foreground">
-                    <span>{maxMacd.toFixed(2)}</span>
-                    <span>0</span>
-                    <span>{(-maxMacd).toFixed(2)}</span>
-                  </div>
-                  <div className="min-w-0 flex-1 space-y-1">
-                    <svg
-                      viewBox={`0 0 ${W} ${SUB_H}`}
-                      preserveAspectRatio="none"
-                      className="h-14 w-full border-b"
-                      onMouseLeave={() => setHoverIdx(null)}
-                    >
-                      <line x1={0} y1={SUB_H / 2} x2={W} y2={SUB_H / 2} stroke="#e5e5e5" strokeWidth="1" />
-                      {macdHist.map((v, i) => {
-                        const y0 = SUB_H / 2;
-                        const y1 = yMacd(v);
-                        return (
-                          <rect
-                            key={i}
-                            x={(i + 0.5) * stepW - bodyW / 2}
-                            y={Math.min(y0, y1)}
-                            width={bodyW}
-                            height={Math.max(Math.abs(y1 - y0), 0.5)}
-                            fill={v >= 0 ? '#86efac' : '#fca5a5'}
-                          />
-                        );
-                      })}
-                      <polyline
-                        fill="none"
-                        stroke="#0a0a0a"
-                        strokeWidth="1.25"
-                        points={macdLine.map((v, i) => `${(i + 0.5) * stepW},${yMacd(v)}`).join(' ')}
-                      />
-                      <polyline
-                        fill="none"
-                        stroke="#2563eb"
-                        strokeWidth="1.25"
-                        points={macdSignal.map((v, i) => `${(i + 0.5) * stepW},${yMacd(v)}`).join(' ')}
-                      />
-                      {hoverIdx !== null && (
-                        <line
-                          x1={(hoverIdx + 0.5) * stepW}
-                          y1={0}
-                          x2={(hoverIdx + 0.5) * stepW}
-                          y2={SUB_H}
-                          stroke="#0a0a0a"
-                          strokeWidth="1"
-                          strokeDasharray="3 3"
-                        />
-                      )}
-                      {rows.map((_, i) => (
-                        <rect
-                          key={i}
-                          x={i * stepW}
-                          y={0}
-                          width={stepW}
-                          height={SUB_H}
-                          fill="transparent"
-                          onMouseEnter={() => setHoverIdx(i)}
-                        />
-                      ))}
-                    </svg>
-                  </div>
-                </div>
-              </div>
-
-              <div className="space-y-1">
-                <div className="flex items-center justify-between font-mono text-[10px] text-muted-foreground">
-                  <span className="group relative cursor-help">
-                    ATR (14)
-                    <Tip text="Average True Range (14): average price volatility per bar, in price units." />
-                  </span>
-                  <span>
-                    {hoverIdx !== null
-                      ? atr[hoverIdx].toFixed(2)
-                      : atr[atr.length - 1].toFixed(2)}
-                  </span>
-                </div>
-                <div className="flex gap-2">
-                  <div className="flex h-14 w-10 flex-col justify-between text-right font-mono text-[10px] text-muted-foreground">
-                    <span>{maxAtr.toFixed(2)}</span>
-                    <span>0</span>
-                  </div>
-                  <div className="min-w-0 flex-1 space-y-1">
-                    <svg
-                      viewBox={`0 0 ${W} ${SUB_H}`}
-                      preserveAspectRatio="none"
-                      className="h-14 w-full border-b"
-                      onMouseLeave={() => setHoverIdx(null)}
-                    >
-                      <polyline
-                        fill="none"
-                        stroke="#0a0a0a"
-                        strokeWidth="1.25"
-                        points={atr.map((v, i) => `${(i + 0.5) * stepW},${yAtr(v)}`).join(' ')}
-                      />
-                      {hoverIdx !== null && (
-                        <line
-                          x1={(hoverIdx + 0.5) * stepW}
-                          y1={0}
-                          x2={(hoverIdx + 0.5) * stepW}
-                          y2={SUB_H}
-                          stroke="#0a0a0a"
-                          strokeWidth="1"
-                          strokeDasharray="3 3"
-                        />
-                      )}
-                      {rows.map((_, i) => (
-                        <rect
-                          key={i}
-                          x={i * stepW}
-                          y={0}
-                          width={stepW}
-                          height={SUB_H}
-                          fill="transparent"
-                          onMouseEnter={() => setHoverIdx(i)}
-                        />
-                      ))}
-                    </svg>
-                  </div>
-                </div>
-              </div>
-
-              <div className="space-y-1">
-                <div className="flex items-center justify-between font-mono text-[10px] text-muted-foreground">
-                  <span className="group relative cursor-help">
-                    OBV
-                    <Tip text="On-Balance Volume: cumulative volume added on up closes and subtracted on down closes." />
-                  </span>
-                  <span>
-                    {fmtCompact(hoverIdx !== null ? obv[hoverIdx] : obv[obv.length - 1])}
-                  </span>
-                </div>
-                <div className="flex gap-2">
-                  <div className="flex h-12 w-10 flex-col justify-between text-right font-mono text-[10px] text-muted-foreground">
-                    <span>{fmtCompact(maxObv)}</span>
-                    <span>{fmtCompact(minObv)}</span>
-                  </div>
-                  <svg
-                    viewBox={`0 0 ${W} ${SUB_H}`}
-                    preserveAspectRatio="none"
-                    className="h-12 min-w-0 flex-1 border-b"
-                    onMouseLeave={() => setHoverIdx(null)}
-                  >
-                    <polyline
-                      fill="none"
-                      stroke="#0a0a0a"
-                      strokeWidth="1.25"
-                      points={obv.map((v, i) => `${(i + 0.5) * stepW},${yObv(v)}`).join(' ')}
-                    />
-                    {hoverIdx !== null && (
-                      <line
-                        x1={(hoverIdx + 0.5) * stepW}
-                        y1={0}
-                        x2={(hoverIdx + 0.5) * stepW}
-                        y2={SUB_H}
-                        stroke="#0a0a0a"
-                        strokeWidth="1"
-                        strokeDasharray="3 3"
-                      />
-                    )}
-                    {rows.map((_, i) => (
-                      <rect
-                        key={i}
-                        x={i * stepW}
-                        y={0}
-                        width={stepW}
-                        height={SUB_H}
-                        fill="transparent"
-                        onMouseEnter={() => setHoverIdx(i)}
-                      />
-                    ))}
-                  </svg>
-                </div>
-              </div>
-
-              <div className="space-y-1">
-                <div className="flex items-center justify-between font-mono text-[10px] text-muted-foreground">
-                  <span className="group relative cursor-help">
-                    ADX (14)
-                    <Tip text="Average Directional Index (14): trend strength (0–100), regardless of direction. Above 25 = strong trend." />
-                  </span>
-                  <span>
-                    {hoverIdx !== null
-                      ? adx[hoverIdx].toFixed(1)
-                      : adx[adx.length - 1].toFixed(1)}
-                  </span>
-                </div>
-                <div className="flex gap-2">
-                  <div className="flex h-12 w-10 flex-col justify-between text-right font-mono text-[10px] text-muted-foreground">
-                    <span>100</span>
-                    <span>25</span>
-                  </div>
-                  <div className="min-w-0 flex-1 space-y-1">
-                    <svg
-                      viewBox={`0 0 ${W} ${SUB_H}`}
-                      preserveAspectRatio="none"
-                      className="h-12 w-full border-b"
-                      onMouseLeave={() => setHoverIdx(null)}
-                    >
-                      <line x1={0} y1={yAdx(25)} x2={W} y2={yAdx(25)} stroke="#e5e5e5" strokeDasharray="3 3" />
-                      <polyline
-                        fill="none"
-                        stroke="#0a0a0a"
-                        strokeWidth="1.25"
-                        points={adx.map((v, i) => `${(i + 0.5) * stepW},${yAdx(v)}`).join(' ')}
-                      />
-                      {hoverIdx !== null && (
-                        <line
-                          x1={(hoverIdx + 0.5) * stepW}
-                          y1={0}
-                          x2={(hoverIdx + 0.5) * stepW}
-                          y2={SUB_H}
-                          stroke="#0a0a0a"
-                          strokeWidth="1"
-                          strokeDasharray="3 3"
-                        />
-                      )}
-                      {rows.map((_, i) => (
-                        <rect
-                          key={i}
-                          x={i * stepW}
-                          y={0}
-                          width={stepW}
-                          height={SUB_H}
-                          fill="transparent"
-                          onMouseEnter={() => setHoverIdx(i)}
-                        />
-                      ))}
-                    </svg>
-                    <div className="flex justify-between font-mono text-[10px] text-muted-foreground">
-                      {xTicks.map((lbl, i) => (
-                        <span key={i}>{lbl}</span>
-                      ))}
-                    </div>
-                  </div>
-                </div>
-              </div>
-            </div>
-          );
-        })()}
-      </div>
+          </button>
+        </>
+      )}
     </div>
   );
 }
@@ -848,87 +892,114 @@ function StepAreaChart({
 
       <div className="rounded-lg border p-4">
         {error && <p className="text-sm text-destructive">{error}</p>}
-        {!rows && !error && <p className="text-sm text-muted-foreground">Loading...</p>}
-        {rows && rows.length > 0 && (() => {
-          const n = rows.length;
-          const stepW = W / n;
-          const yOf = (v: number) => H - (v / maxVal) * (H - 8);
-          const stepLine = rows
-            .map((r, i) => {
-              const x0 = i * stepW;
-              const x1 = (i + 1) * stepW;
-              const y = yOf(r.bars);
-              return i === 0 ? `M ${x0} ${y} H ${x1}` : `V ${y} H ${x1}`;
-            })
-            .join(' ');
-          const stepArea = `${stepLine} V ${H} H 0 Z`;
-          const xTicks = [0, 0.25, 0.5, 0.75, 1].map((t) =>
-            rows[Math.min(n - 1, Math.round(t * (n - 1)))].label
-          );
+        {!rows && !error && (
+          <p className="text-sm text-muted-foreground">Loading...</p>
+        )}
+        {rows &&
+          rows.length > 0 &&
+          (() => {
+            const n = rows.length;
+            const stepW = W / n;
+            const yOf = (v: number) => H - (v / maxVal) * (H - 8);
+            const stepLine = rows
+              .map((r, i) => {
+                const x0 = i * stepW;
+                const x1 = (i + 1) * stepW;
+                const y = yOf(r.bars);
+                return i === 0 ? `M ${x0} ${y} H ${x1}` : `V ${y} H ${x1}`;
+              })
+              .join(' ');
+            const stepArea = `${stepLine} V ${H} H 0 Z`;
+            const xTicks = [0, 0.25, 0.5, 0.75, 1].map(
+              (t) => rows[Math.min(n - 1, Math.round(t * (n - 1)))].label,
+            );
 
-          return (
-            <div className="flex gap-2">
-              <div className={`flex ${hClass} flex-col justify-between text-right font-mono text-[10px] text-muted-foreground`}>
-                <span>{maxVal.toLocaleString()}</span>
-                {!compact && <span>{Math.round(maxVal / 2).toLocaleString()}</span>}
-                <span>0</span>
-              </div>
-              <div className="min-w-0 flex-1 space-y-1">
-                <svg
-                  viewBox={`0 0 ${W} ${H}`}
-                  preserveAspectRatio="none"
-                  className={`${hClass} w-full border-b`}
-                  onMouseLeave={() => setHoverIdx(null)}
+            return (
+              <div className="flex gap-2">
+                <div
+                  className={`flex ${hClass} flex-col justify-between text-right font-mono text-[10px] text-muted-foreground`}
                 >
-                  <line x1={0} y1={yOf(maxVal)} x2={W} y2={yOf(maxVal)} stroke="#f0f0f0" strokeWidth="1" />
-                  <line x1={0} y1={yOf(maxVal / 2)} x2={W} y2={yOf(maxVal / 2)} stroke="#f0f0f0" strokeWidth="1" />
-                  <path d={stepArea} fill={fill} />
-                  <path d={stepLine} fill="none" stroke={stroke} strokeWidth="1" />
-                  {rows.map((r, i) =>
-                    r.errors > 0 ? (
-                      <line
-                        key={`err-${i}`}
-                        x1={(i + 0.5) * stepW}
-                        y1={0}
-                        x2={(i + 0.5) * stepW}
-                        y2={H}
-                        stroke="#dc2626"
-                        strokeWidth="2"
-                      />
-                    ) : null
+                  <span>{maxVal.toLocaleString()}</span>
+                  {!compact && (
+                    <span>{Math.round(maxVal / 2).toLocaleString()}</span>
                   )}
-                  {hoverIdx !== null && (
+                  <span>0</span>
+                </div>
+                <div className="min-w-0 flex-1 space-y-1">
+                  <svg
+                    viewBox={`0 0 ${W} ${H}`}
+                    preserveAspectRatio="none"
+                    className={`${hClass} w-full border-b`}
+                    onMouseLeave={() => setHoverIdx(null)}
+                  >
                     <line
-                      x1={(hoverIdx + 0.5) * stepW}
-                      y1={0}
-                      x2={(hoverIdx + 0.5) * stepW}
-                      y2={H}
-                      stroke="#0a0a0a"
+                      x1={0}
+                      y1={yOf(maxVal)}
+                      x2={W}
+                      y2={yOf(maxVal)}
+                      stroke="#f0f0f0"
                       strokeWidth="1"
-                      strokeDasharray="3 3"
                     />
-                  )}
-                  {rows.map((_, i) => (
-                    <rect
-                      key={i}
-                      x={i * stepW}
-                      y={0}
-                      width={stepW}
-                      height={H}
-                      fill="transparent"
-                      onMouseEnter={() => setHoverIdx(i)}
+                    <line
+                      x1={0}
+                      y1={yOf(maxVal / 2)}
+                      x2={W}
+                      y2={yOf(maxVal / 2)}
+                      stroke="#f0f0f0"
+                      strokeWidth="1"
                     />
-                  ))}
-                </svg>
-                <div className="flex justify-between font-mono text-[10px] text-muted-foreground">
-                  {xTicks.map((lbl, i) => (
-                    <span key={i}>{lbl}</span>
-                  ))}
+                    <path d={stepArea} fill={fill} />
+                    <path
+                      d={stepLine}
+                      fill="none"
+                      stroke={stroke}
+                      strokeWidth="1"
+                    />
+                    {rows.map((r, i) =>
+                      r.errors > 0 ? (
+                        <line
+                          key={`err-${i}`}
+                          x1={(i + 0.5) * stepW}
+                          y1={0}
+                          x2={(i + 0.5) * stepW}
+                          y2={H}
+                          stroke="#dc2626"
+                          strokeWidth="2"
+                        />
+                      ) : null,
+                    )}
+                    {hoverIdx !== null && (
+                      <line
+                        x1={(hoverIdx + 0.5) * stepW}
+                        y1={0}
+                        x2={(hoverIdx + 0.5) * stepW}
+                        y2={H}
+                        stroke="#0a0a0a"
+                        strokeWidth="1"
+                        strokeDasharray="3 3"
+                      />
+                    )}
+                    {rows.map((_, i) => (
+                      <rect
+                        key={i}
+                        x={i * stepW}
+                        y={0}
+                        width={stepW}
+                        height={H}
+                        fill="transparent"
+                        onMouseEnter={() => setHoverIdx(i)}
+                      />
+                    ))}
+                  </svg>
+                  <div className="flex justify-between font-mono text-[10px] text-muted-foreground">
+                    {xTicks.map((lbl, i) => (
+                      <span key={i}>{lbl}</span>
+                    ))}
+                  </div>
                 </div>
               </div>
-            </div>
-          );
-        })()}
+            );
+          })()}
       </div>
     </div>
   );
@@ -942,21 +1013,48 @@ export default function App() {
   const [tab, setTab] = useState<Tab>('health');
   const [schemaOpen, setSchemaOpen] = useState(true);
   const [schema, setSchema] = useState<SchemaMap>({});
-  const [openDatasets, setOpenDatasets] = useState<Record<string, boolean>>({ external: true });
+  const [openDatasets, setOpenDatasets] = useState<Record<string, boolean>>({
+    external: true,
+  });
   const [sql, setSql] = useState(DEFAULT_SQL);
   const [result, setResult] = useState<QueryResult | null>(null);
   const [error, setError] = useState('');
   const [hourlyRows, setHourlyRows] = useState<SeriesPoint[] | null>(null);
   const [dailyRows, setDailyRows] = useState<SeriesPoint[] | null>(null);
-  const [hourlyErrRows, setHourlyErrRows] = useState<SeriesPoint[] | null>(null);
+  const [hourlyErrRows, setHourlyErrRows] = useState<SeriesPoint[] | null>(
+    null,
+  );
   const [dailyErrRows, setDailyErrRows] = useState<SeriesPoint[] | null>(null);
   const [dashError, setDashError] = useState('');
   const [tickers, setTickers] = useState<string[]>([]);
   const [ticker, setTicker] = useState('');
-  const [barsDays, setBarsDays] = useState(7);
+  const [barsDays, setBarsDays] = useState(90);
+  const [barsInterval, setBarsInterval] = useState<BarsInterval>('1D');
+  const [indicators, setIndicators] = useState<IndicatorState>({
+    sma: true,
+    sma50: false,
+    sma200: false,
+    ema: false,
+    vwap: false,
+    bb: false,
+    macd: true,
+    rsi: false,
+    stoch: false,
+    cci: false,
+    atr: false,
+    obv: false,
+    adx: false,
+  });
   const [barRows, setBarRows] = useState<BarPoint[] | null>(null);
-  const [assetInfo, setAssetInfo] = useState<QueryResult | null>(null);
+  const [assetsMap, setAssetsMap] = useState<
+    Record<string, { name: string; exchange: string }>
+  >({});
   const [barsError, setBarsError] = useState('');
+  const barsCacheRef = useRef<Map<string, { bars: BarPoint[]; ts: number }>>(
+    new Map(),
+  );
+  const indicatorsRef = useRef<HTMLDetailsElement | null>(null);
+  const indicatorsTimer = useRef<number | null>(null);
 
   useEffect(() => {
     fetch('/api/me')
@@ -1009,7 +1107,7 @@ export default function App() {
             label: String(r.label ?? ''),
             bars: Number(r.bars ?? 0),
             errors: Number(r.errors ?? 0),
-          }))
+          })),
         );
 
     Promise.all([
@@ -1029,41 +1127,6 @@ export default function App() {
 
   useEffect(() => {
     if (!signedIn || tab !== 'bars' || tickers.length > 0) return;
-    fetch('/api/sql', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ sql: TICKERS_SQL }),
-    })
-      .then(async (r) => {
-        if (!r.ok) throw new Error(await r.text());
-        return r.json() as Promise<QueryResult>;
-      })
-      .then((d) => {
-        const list = d.rows.map((r) => String(r.symbol ?? '')).filter(Boolean);
-        setTickers(list);
-        if (list.length > 0) setTicker((prev) => prev || (list.includes('SPY') ? 'SPY' : list[0]));
-      })
-      .catch((e) => setBarsError(String(e instanceof Error ? e.message : e)));
-  }, [signedIn, tab, tickers.length]);
-
-  useEffect(() => {
-    if (!signedIn || tab !== 'bars' || !ticker || !/^[A-Z0-9._-]+$/.test(ticker)) return;
-    setBarsError('');
-    setBarRows(null);
-    setAssetInfo(null);
-    const barsQ = `SELECT
-  FORMAT_TIMESTAMP('%m-%d %H:00', ts) AS label,
-  open, high, low, close, volume
-FROM ext_bar
-WHERE timeframe = '1Hour'
-  AND symbol = '${ticker}'
-  AND ts >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL ${barsDays} DAY)
-ORDER BY ts ASC`;
-    const assetQ = `SELECT name, exchange, asset_class
-FROM ext_asset
-WHERE symbol = '${ticker}'
-ORDER BY checked_at DESC
-LIMIT 1`;
     const runQ = (q: string) =>
       fetch('/api/sql', {
         method: 'POST',
@@ -1073,23 +1136,87 @@ LIMIT 1`;
         if (!r.ok) throw new Error(await r.text());
         return r.json() as Promise<QueryResult>;
       });
-
-    Promise.all([runQ(barsQ), runQ(assetQ)])
-      .then(([barsData, assetData]) => {
-        setBarRows(
-          barsData.rows.map((r) => ({
-            label: String(r.label ?? ''),
-            open: Number(r.open ?? 0),
-            high: Number(r.high ?? 0),
-            low: Number(r.low ?? 0),
-            close: Number(r.close ?? 0),
-            volume: Number(r.volume ?? 0),
-          }))
-        );
-        setAssetInfo(assetData);
+    const assetsQ = `SELECT symbol, name, exchange
+FROM ext_asset
+QUALIFY ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY checked_at DESC) = 1`;
+    Promise.all([runQ(TICKERS_SQL), runQ(assetsQ).catch(() => null)])
+      .then(([tickerData, assetsData]) => {
+        const list = tickerData.rows
+          .map((r) => String(r.symbol ?? ''))
+          .filter(Boolean);
+        setTickers(list);
+        if (list.length > 0)
+          setTicker((prev) => prev || (list.includes('SPY') ? 'SPY' : list[0]));
+        if (assetsData) {
+          const map: Record<string, { name: string; exchange: string }> = {};
+          for (const r of assetsData.rows) {
+            const sym = String(r.symbol ?? '');
+            if (sym)
+              map[sym] = {
+                name: String(r.name ?? ''),
+                exchange: String(r.exchange ?? ''),
+              };
+          }
+          setAssetsMap(map);
+        }
       })
       .catch((e) => setBarsError(String(e instanceof Error ? e.message : e)));
-  }, [signedIn, tab, ticker, barsDays]);
+  }, [signedIn, tab, tickers.length]);
+
+  useEffect(() => {
+    if (
+      !signedIn ||
+      tab !== 'bars' ||
+      !ticker ||
+      !/^[A-Z0-9._-]+$/.test(ticker)
+    )
+      return;
+    setBarsError('');
+    const key = `${ticker}|${barsInterval}`;
+    const cached = barsCacheRef.current.get(key);
+    if (cached && Date.now() - cached.ts < 5 * 60 * 1000) {
+      setBarRows(cached.bars);
+      return;
+    }
+    let cancelled = false;
+    setBarRows(null);
+    fetch('/api/sql', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sql: barsSql(ticker, barsInterval) }),
+    })
+      .then(async (r) => {
+        if (!r.ok) throw new Error(await r.text());
+        return r.json() as Promise<QueryResult>;
+      })
+      .then((barsData) => {
+        if (cancelled) return;
+        const bars = barsData.rows.map((r) => ({
+          time: Number(r.time ?? 0),
+          open: Number(r.open ?? 0),
+          high: Number(r.high ?? 0),
+          low: Number(r.low ?? 0),
+          close: Number(r.close ?? 0),
+          volume: Number(r.volume ?? 0),
+        }));
+        barsCacheRef.current.set(key, { bars, ts: Date.now() });
+        setBarRows(bars);
+      })
+      .catch((e) => {
+        if (!cancelled)
+          setBarsError(String(e instanceof Error ? e.message : e));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [signedIn, tab, ticker, barsInterval]);
+
+  const visibleBarRows = useMemo(() => {
+    if (!barRows) return null;
+    if (barsDays >= 90 || barRows.length === 0) return barRows;
+    const cutoff = barRows[barRows.length - 1].time - barsDays * 86400;
+    return barRows.filter((r) => r.time >= cutoff);
+  }, [barRows, barsDays]);
 
   if (email === null) {
     return null;
@@ -1100,7 +1227,9 @@ LIMIT 1`;
       <div className="flex min-h-screen flex-col bg-background text-foreground">
         <header className="border-b">
           <div className="mx-auto flex h-14 max-w-5xl items-center justify-between px-4">
-            <span className="text-sm font-semibold tracking-tight">moneybot</span>
+            <span className="text-sm font-semibold tracking-tight">
+              moneybot
+            </span>
           </div>
         </header>
 
@@ -1123,7 +1252,8 @@ LIMIT 1`;
   const datasets = Object.keys(schema).sort((a, b) => {
     const ia = LAYER_ORDER.indexOf(a);
     const ib = LAYER_ORDER.indexOf(b);
-    if (ia !== -1 || ib !== -1) return (ia === -1 ? 999 : ia) - (ib === -1 ? 999 : ib);
+    if (ia !== -1 || ib !== -1)
+      return (ia === -1 ? 999 : ia) - (ib === -1 ? 999 : ib);
     return a.localeCompare(b);
   });
 
@@ -1132,7 +1262,9 @@ LIMIT 1`;
       {sidebarOpen && (
         <aside className="flex w-48 shrink-0 flex-col border-r">
           <div className="flex h-14 items-center border-b px-4">
-            <span className="text-sm font-semibold tracking-tight">moneybot</span>
+            <span className="text-sm font-semibold tracking-tight">
+              moneybot
+            </span>
           </div>
           <nav className="flex-1 p-2 text-sm">
             <button
@@ -1141,7 +1273,9 @@ LIMIT 1`;
               className="flex w-full items-center justify-between rounded-md px-2 py-1.5 text-left font-medium hover:bg-muted"
             >
               <span>Data</span>
-              <span className="text-xs text-muted-foreground">{dataOpen ? '▾' : '▸'}</span>
+              <span className="text-xs text-muted-foreground">
+                {dataOpen ? '▾' : '▸'}
+              </span>
             </button>
             {dataOpen && (
               <div className="mt-1 space-y-0.5 pl-3">
@@ -1149,31 +1283,35 @@ LIMIT 1`;
                   type="button"
                   onClick={() => setTab('health')}
                   className={`flex w-full items-center rounded-md px-2 py-1.5 text-left text-xs font-medium ${
-                    tab === 'health' ? 'bg-muted' : 'text-muted-foreground hover:bg-muted'
+                    tab === 'health'
+                      ? 'bg-muted'
+                      : 'text-muted-foreground hover:bg-muted'
                   }`}
                 >
                   Health
                 </button>
                 <button
                   type="button"
-                  onClick={() => setTab('bars')}
-                  className={`flex w-full items-center rounded-md px-2 py-1.5 text-left text-xs font-medium ${
-                    tab === 'bars' ? 'bg-muted' : 'text-muted-foreground hover:bg-muted'
-                  }`}
-                >
-                  Bars
-                </button>
-                <button
-                  type="button"
                   onClick={() => setTab('sql')}
                   className={`flex w-full items-center rounded-md px-2 py-1.5 text-left text-xs font-medium ${
-                    tab === 'sql' ? 'bg-muted' : 'text-muted-foreground hover:bg-muted'
+                    tab === 'sql'
+                      ? 'bg-muted'
+                      : 'text-muted-foreground hover:bg-muted'
                   }`}
                 >
                   SQL
                 </button>
               </div>
             )}
+            <button
+              type="button"
+              onClick={() => setTab('bars')}
+              className={`mt-1 flex w-full items-center rounded-md px-2 py-1.5 text-left font-medium ${
+                tab === 'bars' ? 'bg-muted' : 'hover:bg-muted'
+              }`}
+            >
+              Candlesticks
+            </button>
           </nav>
         </aside>
       )}
@@ -1189,7 +1327,9 @@ LIMIT 1`;
             {sidebarOpen ? '«' : '»'}
           </button>
           <div className="flex items-center gap-3">
-            <span className="text-sm text-muted-foreground">{email || 'local'}</span>
+            <span className="text-sm text-muted-foreground">
+              {email || 'local'}
+            </span>
             {email ? (
               <a
                 href="/?gcp-iap-mode=CLEAR_LOGIN_COOKIE"
@@ -1229,7 +1369,9 @@ LIMIT 1`;
               {schemaOpen && (
                 <div className="flex-1 overflow-y-auto p-2 text-xs">
                   {datasets.length === 0 && (
-                    <p className="px-2 py-1 text-muted-foreground">No schemas</p>
+                    <p className="px-2 py-1 text-muted-foreground">
+                      No schemas
+                    </p>
                   )}
                   {datasets.map((ds) => {
                     const open = Boolean(openDatasets[ds]);
@@ -1237,10 +1379,17 @@ LIMIT 1`;
                       <div key={ds} className="mb-1">
                         <button
                           type="button"
-                          onClick={() => setOpenDatasets((prev) => ({ ...prev, [ds]: !open }))}
+                          onClick={() =>
+                            setOpenDatasets((prev) => ({
+                              ...prev,
+                              [ds]: !open,
+                            }))
+                          }
                           className="flex w-full items-center gap-1.5 rounded px-1.5 py-1 text-left font-medium hover:bg-muted"
                         >
-                          <span className="text-muted-foreground">{open ? '▾' : '▸'}</span>
+                          <span className="text-muted-foreground">
+                            {open ? '▾' : '▸'}
+                          </span>
                           <span className="truncate font-mono">{ds}</span>
                         </button>
                         {open && (
@@ -1286,8 +1435,14 @@ LIMIT 1`;
               </div>
 
               <div className="rounded-lg border">
-                {error && <p className="p-4 text-sm text-destructive">{error}</p>}
-                {!result && !error && <p className="p-4 text-sm text-muted-foreground">Loading...</p>}
+                {error && (
+                  <p className="p-4 text-sm text-destructive">{error}</p>
+                )}
+                {!result && !error && (
+                  <p className="p-4 text-sm text-muted-foreground">
+                    Loading...
+                  </p>
+                )}
                 {result && result.rows.length === 0 && (
                   <p className="p-4 text-sm text-muted-foreground">No rows.</p>
                 )}
@@ -1320,55 +1475,188 @@ LIMIT 1`;
             </div>
           </main>
         ) : tab === 'bars' ? (
-          <main className="flex-1 p-4">
-            <div className="mx-auto max-w-6xl space-y-2">
+          <main className="flex h-[calc(100vh-3.5rem)] flex-col p-4">
+            <div className="flex min-h-0 flex-1 flex-col space-y-2">
               <div className="flex flex-wrap items-center gap-3">
-                <select
-                  aria-label="Ticker"
-                  value={ticker}
-                  onChange={(e) => setTicker(e.target.value)}
-                  className="h-8 rounded-md border bg-background px-2 font-mono text-xs focus:outline-none"
+                <div className="relative inline-flex items-center">
+                  <select
+                    aria-label="Ticker"
+                    value={ticker}
+                    onChange={(e) => setTicker(e.target.value)}
+                    className="h-8 appearance-none rounded-md border bg-background pl-2.5 pr-7 font-mono text-xs cursor-pointer hover:bg-muted/60 focus:outline-none"
+                  >
+                    {tickers.map((t) => (
+                      <option key={t} value={t}>
+                        {t}
+                      </option>
+                    ))}
+                  </select>
+                  <svg
+                    viewBox="0 0 16 16"
+                    className="pointer-events-none absolute right-2 h-3.5 w-3.5 text-muted-foreground"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="1.75"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  >
+                    <path d="M4.5 6.5 8 10l3.5-3.5" />
+                  </svg>
+                </div>
+                <details
+                  ref={indicatorsRef}
+                  className="relative"
+                  onMouseEnter={() => {
+                    if (indicatorsTimer.current)
+                      window.clearTimeout(indicatorsTimer.current);
+                  }}
+                  onMouseLeave={() => {
+                    if (indicatorsTimer.current)
+                      window.clearTimeout(indicatorsTimer.current);
+                    indicatorsTimer.current = window.setTimeout(() => {
+                      if (indicatorsRef.current)
+                        indicatorsRef.current.open = false;
+                    }, 1000);
+                  }}
                 >
-                  {tickers.map((t) => (
-                    <option key={t} value={t}>
-                      {t}
-                    </option>
-                  ))}
-                </select>
-                {assetInfo && assetInfo.rows[0] && (
+                  <summary
+                    title="Indicators"
+                    aria-label="Indicators"
+                    className="flex h-8 w-8 cursor-pointer list-none items-center justify-center rounded-md border bg-background select-none hover:bg-muted"
+                  >
+                    <svg
+                      viewBox="0 0 16 16"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="1.5"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      className="h-3.5 w-3.5"
+                    >
+                      <path d="M2 12l3.5-4 3 2.5L14 4" />
+                      <path d="M11 4h3v3" />
+                    </svg>
+                  </summary>
+                  <div className="absolute left-0 z-50 mt-1 w-52 space-y-1 rounded-md border bg-background p-2 shadow-md">
+                    {INDICATORS.map((ind) => (
+                      <label
+                        key={ind.key}
+                        className="group relative flex cursor-pointer items-center gap-2 rounded px-1 py-1 font-mono text-xs hover:bg-muted"
+                      >
+                        <input
+                          type="checkbox"
+                          checked={indicators[ind.key]}
+                          onChange={() =>
+                            setIndicators((prev) => {
+                              const single: Indicator[] = [
+                                'rsi',
+                                'stoch',
+                                'cci',
+                                'atr',
+                                'obv',
+                                'adx',
+                              ];
+                              if (single.includes(ind.key)) {
+                                const next = !prev[ind.key];
+                                return {
+                                  ...prev,
+                                  rsi: false,
+                                  stoch: false,
+                                  cci: false,
+                                  atr: false,
+                                  obv: false,
+                                  adx: false,
+                                  [ind.key]: next,
+                                };
+                              }
+                              return { ...prev, [ind.key]: !prev[ind.key] };
+                            })
+                          }
+                        />
+                        <span>{ind.label}</span>
+                        <span className="pointer-events-none invisible absolute left-full top-0 z-50 ml-2 w-64 rounded-md border bg-background p-2 font-sans text-[11px] font-normal leading-snug text-foreground shadow-md group-hover:visible">
+                          {ind.tip}
+                        </span>
+                      </label>
+                    ))}
+                  </div>
+                </details>
+                {assetsMap[ticker] && (
                   <div className="flex items-center gap-2 text-xs text-muted-foreground">
                     <span className="font-medium text-foreground">
-                      {String(assetInfo.rows[0].name ?? '')}
+                      {assetsMap[ticker].name}
                     </span>
                     <span>·</span>
-                    <span className="font-mono">{String(assetInfo.rows[0].exchange ?? '')}</span>
-                    <span>·</span>
-                    <span className="font-mono">{String(assetInfo.rows[0].asset_class ?? '')}</span>
+                    <span className="font-mono">
+                      {assetsMap[ticker].exchange}
+                    </span>
                   </div>
                 )}
                 <div className="ml-auto flex items-center gap-2">
-                  <label htmlFor="days-slider" className="font-mono text-xs text-muted-foreground">
-                    {barsDays}d
-                  </label>
-                  <input
-                    id="days-slider"
-                    type="range"
-                    min={1}
-                    max={30}
-                    value={barsDays}
-                    onChange={(e) => setBarsDays(Number(e.target.value))}
-                    className="h-1.5 w-28 accent-primary"
-                  />
+                  <button
+                    type="button"
+                    title="Hourly candles"
+                    onClick={() =>
+                      setBarsInterval((prev) => (prev === '1H' ? '1D' : '1H'))
+                    }
+                    className={`h-7 rounded-md px-2 font-mono text-xs font-medium transition-colors ${
+                      barsInterval === '1H'
+                        ? 'border bg-muted text-foreground'
+                        : 'text-muted-foreground hover:bg-muted/60 hover:text-foreground'
+                    }`}
+                  >
+                    H
+                  </button>
+                  <span className="h-4 w-px bg-border" aria-hidden="true" />
+                  <div className="flex items-center gap-1">
+                    {(
+                      [
+                        ['1D', 1],
+                        ['1W', 7],
+                        ['1M', 30],
+                        ['3M', 90],
+                      ] as const
+                    ).map(([label, days]) => (
+                      <button
+                        key={label}
+                        type="button"
+                        onClick={() => setBarsDays(days)}
+                        className={`h-7 rounded-md px-2 font-mono text-xs font-medium transition-colors ${
+                          barsDays === days
+                            ? 'border bg-muted text-foreground'
+                            : 'text-muted-foreground hover:bg-muted/60 hover:text-foreground'
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
                 </div>
               </div>
-              <CandlestickChart ticker={ticker || '...'} days={barsDays} rows={barRows} error={barsError} />
+              <CandlestickChart
+                rows={visibleBarRows}
+                intraday={barsInterval === '1H'}
+                error={barsError}
+                indicators={indicators}
+                onToggleMacd={() =>
+                  setIndicators((prev) => ({ ...prev, macd: !prev.macd }))
+                }
+              />
             </div>
           </main>
         ) : (
           <main className="flex-1 p-6">
             <div className="mx-auto grid max-w-6xl grid-cols-1 gap-6 lg:grid-cols-2">
-              <StepAreaChart title="Hourly runs (7d)" rows={hourlyRows} error={dashError} />
-              <StepAreaChart title="Daily runs (7d)" rows={dailyRows} error={dashError} />
+              <StepAreaChart
+                title="Hourly runs (7d)"
+                rows={hourlyRows}
+                error={dashError}
+              />
+              <StepAreaChart
+                title="Daily runs (7d)"
+                rows={dailyRows}
+                error={dashError}
+              />
               <StepAreaChart
                 title="Hourly run errors (7d)"
                 rows={hourlyErrRows}
