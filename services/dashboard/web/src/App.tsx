@@ -1010,7 +1010,7 @@ export default function App() {
   const [localSignedIn, setLocalSignedIn] = useState(false);
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [dataOpen, setDataOpen] = useState(true);
-  const [tab, setTab] = useState<Tab>('health');
+  const [tab, setTab] = useState<Tab>('bars');
   const [schemaOpen, setSchemaOpen] = useState(true);
   const [schema, setSchema] = useState<SchemaMap>({});
   const [openDatasets, setOpenDatasets] = useState<Record<string, boolean>>({
