@@ -1313,6 +1313,27 @@ QUALIFY ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY checked_at DESC) = 1`;
               Candlesticks
             </button>
           </nav>
+          <div className="border-t p-3 space-y-2">
+            <div className="truncate text-xs text-muted-foreground" title={email || 'local'}>
+              {email || 'local'}
+            </div>
+            {email ? (
+              <a
+                href="/?gcp-iap-mode=CLEAR_LOGIN_COOKIE"
+                className="inline-flex h-8 w-full items-center justify-center rounded-md border px-3 text-xs font-medium transition-colors hover:bg-muted"
+              >
+                Log out
+              </a>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setLocalSignedIn(false)}
+                className="inline-flex h-8 w-full items-center justify-center rounded-md border px-3 text-xs font-medium transition-colors hover:bg-muted"
+              >
+                Log out
+              </button>
+            )}
+          </div>
         </aside>
       )}
 
@@ -1326,27 +1347,6 @@ QUALIFY ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY checked_at DESC) = 1`;
           >
             {sidebarOpen ? '«' : '»'}
           </button>
-          <div className="flex items-center gap-3">
-            <span className="text-sm text-muted-foreground">
-              {email || 'local'}
-            </span>
-            {email ? (
-              <a
-                href="/?gcp-iap-mode=CLEAR_LOGIN_COOKIE"
-                className="inline-flex h-8 items-center rounded-md border px-3 text-xs font-medium transition-colors hover:bg-muted"
-              >
-                Log out
-              </a>
-            ) : (
-              <button
-                type="button"
-                onClick={() => setLocalSignedIn(false)}
-                className="inline-flex h-8 items-center rounded-md border px-3 text-xs font-medium transition-colors hover:bg-muted"
-              >
-                Log out
-              </button>
-            )}
-          </div>
         </header>
 
         {tab === 'sql' ? (
