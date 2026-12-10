@@ -73,6 +73,50 @@ LEFT JOIN counts USING (d)
 LEFT JOIN errs USING (d)
 ORDER BY days.d ASC`;
 
+const HOURLY_ERRORS_7D_SQL = `WITH hours AS (
+  SELECT hr
+  FROM UNNEST(GENERATE_TIMESTAMP_ARRAY(
+    TIMESTAMP_TRUNC(TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 7 DAY), HOUR),
+    TIMESTAMP_TRUNC(CURRENT_TIMESTAMP(), HOUR),
+    INTERVAL 1 HOUR
+  )) AS hr
+),
+errs AS (
+  SELECT TIMESTAMP_TRUNC(started_at, HOUR) AS hr, COUNT(*) AS bars
+  FROM ext_run
+  WHERE job = 'hourly_bar'
+    AND status != 'ok'
+    AND started_at >= TIMESTAMP_TRUNC(TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 7 DAY), HOUR)
+  GROUP BY 1
+)
+SELECT
+  FORMAT_TIMESTAMP('%m-%d %H:00', hours.hr) AS label,
+  COALESCE(errs.bars, 0) AS bars,
+  0 AS errors
+FROM hours
+LEFT JOIN errs USING (hr)
+ORDER BY hours.hr ASC`;
+
+const DAILY_ERRORS_7D_SQL = `WITH days AS (
+  SELECT d
+  FROM UNNEST(GENERATE_DATE_ARRAY(DATE_SUB(CURRENT_DATE(), INTERVAL 7 DAY), CURRENT_DATE())) AS d
+),
+errs AS (
+  SELECT DATE(started_at) AS d, COUNT(*) AS bars
+  FROM ext_run
+  WHERE job = 'daily_bar'
+    AND status != 'ok'
+    AND started_at >= TIMESTAMP(DATE_SUB(CURRENT_DATE(), INTERVAL 7 DAY))
+  GROUP BY 1
+)
+SELECT
+  FORMAT_DATE('%m-%d', days.d) AS label,
+  COALESCE(errs.bars, 0) AS bars,
+  0 AS errors
+FROM days
+LEFT JOIN errs USING (d)
+ORDER BY days.d ASC`;
+
 const LAYER_ORDER = ['external', 'staging', 'intermediate', 'mart'];
 
 type QueryResult = { columns: string[]; rows: Record<string, unknown>[] };
@@ -84,15 +128,24 @@ function StepAreaChart({
   title,
   rows,
   error,
+  unit = 'bars',
+  fill = '#e5e5e5',
+  stroke = '#a3a3a3',
+  compact = false,
 }: {
   title: string;
   rows: SeriesPoint[] | null;
   error: string;
+  unit?: string;
+  fill?: string;
+  stroke?: string;
+  compact?: boolean;
 }) {
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
 
   const W = 800;
-  const H = 200;
+  const H = compact ? 100 : 200;
+  const hClass = compact ? 'h-24' : 'h-48';
   const total = rows ? rows.reduce((acc, r) => acc + r.bars, 0) : 0;
   const totalErrors = rows ? rows.reduce((acc, r) => acc + r.errors, 0) : 0;
   const maxVal = rows ? Math.max(...rows.map((r) => r.bars), 1) : 1;
@@ -104,9 +157,9 @@ function StepAreaChart({
         <h2 className="text-sm font-semibold tracking-tight">{title}</h2>
         <span className="font-mono text-xs text-muted-foreground">
           {hovered
-            ? `${hovered.label} · ${hovered.bars.toLocaleString()} bars${hovered.errors > 0 ? ` · ${hovered.errors} err` : ''}`
+            ? `${hovered.label} · ${hovered.bars.toLocaleString()} ${unit}${hovered.errors > 0 ? ` · ${hovered.errors} err` : ''}`
             : rows
-              ? `${total.toLocaleString()} bars · ${rows.length} pts${totalErrors > 0 ? ` · ${totalErrors} err` : ''}`
+              ? `${total.toLocaleString()} ${unit} · ${rows.length} pts${totalErrors > 0 ? ` · ${totalErrors} err` : ''}`
               : ''}
         </span>
       </div>
@@ -133,22 +186,22 @@ function StepAreaChart({
 
           return (
             <div className="flex gap-2">
-              <div className="flex h-48 flex-col justify-between text-right font-mono text-[10px] text-muted-foreground">
+              <div className={`flex ${hClass} flex-col justify-between text-right font-mono text-[10px] text-muted-foreground`}>
                 <span>{maxVal.toLocaleString()}</span>
-                <span>{Math.round(maxVal / 2).toLocaleString()}</span>
+                {!compact && <span>{Math.round(maxVal / 2).toLocaleString()}</span>}
                 <span>0</span>
               </div>
               <div className="min-w-0 flex-1 space-y-1">
                 <svg
                   viewBox={`0 0 ${W} ${H}`}
                   preserveAspectRatio="none"
-                  className="h-48 w-full border-b"
+                  className={`${hClass} w-full border-b`}
                   onMouseLeave={() => setHoverIdx(null)}
                 >
                   <line x1={0} y1={yOf(maxVal)} x2={W} y2={yOf(maxVal)} stroke="#f0f0f0" strokeWidth="1" />
                   <line x1={0} y1={yOf(maxVal / 2)} x2={W} y2={yOf(maxVal / 2)} stroke="#f0f0f0" strokeWidth="1" />
-                  <path d={stepArea} fill="#e5e5e5" />
-                  <path d={stepLine} fill="none" stroke="#a3a3a3" strokeWidth="1" />
+                  <path d={stepArea} fill={fill} />
+                  <path d={stepLine} fill="none" stroke={stroke} strokeWidth="1" />
                   {rows.map((r, i) =>
                     r.errors > 0 ? (
                       <line
@@ -213,6 +266,8 @@ export default function App() {
   const [error, setError] = useState('');
   const [hourlyRows, setHourlyRows] = useState<SeriesPoint[] | null>(null);
   const [dailyRows, setDailyRows] = useState<SeriesPoint[] | null>(null);
+  const [hourlyErrRows, setHourlyErrRows] = useState<SeriesPoint[] | null>(null);
+  const [dailyErrRows, setDailyErrRows] = useState<SeriesPoint[] | null>(null);
   const [dashError, setDashError] = useState('');
 
   useEffect(() => {
@@ -269,10 +324,17 @@ export default function App() {
           }))
         );
 
-    Promise.all([runSeries(HOURLY_7D_SQL), runSeries(DAILY_7D_SQL)])
-      .then(([h, d]) => {
+    Promise.all([
+      runSeries(HOURLY_7D_SQL),
+      runSeries(DAILY_7D_SQL),
+      runSeries(HOURLY_ERRORS_7D_SQL),
+      runSeries(DAILY_ERRORS_7D_SQL),
+    ])
+      .then(([h, d, he, de]) => {
         setHourlyRows(h);
         setDailyRows(d);
+        setHourlyErrRows(he);
+        setDailyErrRows(de);
       })
       .catch((e) => setDashError(String(e instanceof Error ? e.message : e)));
   }, [signedIn, tab]);
@@ -499,8 +561,26 @@ export default function App() {
         ) : (
           <main className="flex-1 p-6">
             <div className="mx-auto grid max-w-6xl grid-cols-1 gap-6 lg:grid-cols-2">
-              <StepAreaChart title="Hourly bars (7d)" rows={hourlyRows} error={dashError} />
-              <StepAreaChart title="Daily bars (7d)" rows={dailyRows} error={dashError} />
+              <StepAreaChart title="Hourly runs (7d)" rows={hourlyRows} error={dashError} />
+              <StepAreaChart title="Daily runs (7d)" rows={dailyRows} error={dashError} />
+              <StepAreaChart
+                title="Hourly run errors (7d)"
+                rows={hourlyErrRows}
+                error={dashError}
+                unit="errors"
+                fill="#fee2e2"
+                stroke="#dc2626"
+                compact
+              />
+              <StepAreaChart
+                title="Daily run errors (7d)"
+                rows={dailyErrRows}
+                error={dashError}
+                unit="errors"
+                fill="#fee2e2"
+                stroke="#dc2626"
+                compact
+              />
             </div>
           </main>
         )}
