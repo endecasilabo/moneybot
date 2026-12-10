@@ -425,6 +425,13 @@ resource "google_bigquery_dataset_iam_member" "dashboard_external_viewer" {
   member     = "serviceAccount:${google_service_account.dashboard.email}"
 }
 
+# Candlesticks reads staging.stg_hourly_bars and staging.stg_daily_bars.
+resource "google_bigquery_dataset_iam_member" "dashboard_staging_viewer" {
+  dataset_id = google_bigquery_dataset.layer["staging"].dataset_id
+  role       = "roles/bigquery.dataViewer"
+  member     = "serviceAccount:${google_service_account.dashboard.email}"
+}
+
 resource "google_cloud_run_v2_service" "dashboard" {
   provider            = google-beta
   count               = local.dashboard_on ? 1 : 0

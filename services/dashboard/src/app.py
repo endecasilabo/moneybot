@@ -9,6 +9,7 @@ On Cloud Run the client uses the moneybot-dashboard service account. Locally it 
 """
 
 import os
+import time
 from functools import lru_cache
 from pathlib import Path
 
@@ -93,18 +94,32 @@ class SqlRequest(BaseModel):
     sql: str
 
 
+# ponytail: process-local TTL cache (max 200 queries, 5m TTL); upgrade to Redis if multi-replica matters.
+_SQL_CACHE_TTL = 300.0
+_SQL_CACHE_MAX = 200
+_sql_cache: dict[str, tuple[float, dict]] = {}
+
+
 @app.post("/api/sql")
 def run_sql(req: SqlRequest) -> dict:
     # Read-only by IAM (moneybot-dashboard only has dataViewer). Cap rows and bytes billed.
     query = req.sql.strip()
     if not query:
         raise HTTPException(400, "sql is empty")
+    now = time.monotonic()
+    hit = _sql_cache.get(query)
+    if hit and now - hit[0] < _SQL_CACHE_TTL:
+        return hit[1]
     job_config = bigquery.QueryJobConfig(maximum_bytes_billed=100 * 1024 * 1024)
     try:
-        result = _bq().query(query, job_config=job_config).result(max_results=1000)
+        result = _bq().query(query, job_config=job_config).result(max_results=2500)
         columns = [field.name for field in result.schema]
         rows = [dict(row.items()) for row in result]
-        return {"columns": columns, "rows": rows}
+        payload = {"columns": columns, "rows": rows}
+        if len(_sql_cache) >= _SQL_CACHE_MAX:
+            _sql_cache.pop(next(iter(_sql_cache)))
+        _sql_cache[query] = (now, payload)
+        return payload
     except (GoogleAPICallError, GoogleAuthError) as e:
         raise HTTPException(502, str(e)) from e
 
