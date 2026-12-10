@@ -46,7 +46,7 @@ class TestConfig(unittest.TestCase):
             calls = Config.load().calls("hourly")
         self.assertEqual(
             [(call.spec.name, call.spec.kind) for call in calls],
-            [("hourly_bar", "bars"), ("dbt_build", "dbt")],
+            [("asset", "asset"), ("hourly_bar", "bars"), ("dbt_build", "dbt")],
         )
 
     def test_daily_run_builds_dbt_only_after_the_bars(self) -> None:
