@@ -17,6 +17,7 @@ from fastapi.staticfiles import StaticFiles
 from google.api_core.exceptions import GoogleAPICallError
 from google.auth.exceptions import GoogleAuthError
 from google.cloud import bigquery
+from pydantic import BaseModel
 
 STATIC = Path(__file__).resolve().parent.parent / "static"
 
@@ -68,6 +69,43 @@ def runs(limit: int = Query(default=50, ge=1, le=500)) -> list[dict]:
         GoogleAPICallError,
         GoogleAuthError,
     ) as e:  # GoogleAuthError: no ADC, or expired ADC (RefreshError)
+        raise HTTPException(502, str(e)) from e
+
+
+@app.get("/api/schema")
+def schema() -> dict[str, list[str]]:
+    # Datasets and tables visible to this account, for the SQL schema tree.
+    try:
+        client = _bq()
+        out: dict[str, list[str]] = {}
+        for ds in client.list_datasets():
+            try:
+                tables = sorted(t.table_id for t in client.list_tables(ds.reference))
+            except GoogleAPICallError:
+                tables = []
+            out[ds.dataset_id] = tables
+        return dict(sorted(out.items()))
+    except (GoogleAPICallError, GoogleAuthError) as e:
+        raise HTTPException(502, str(e)) from e
+
+
+class SqlRequest(BaseModel):
+    sql: str
+
+
+@app.post("/api/sql")
+def run_sql(req: SqlRequest) -> dict:
+    # Read-only by IAM (moneybot-dashboard only has dataViewer). Cap rows and bytes billed.
+    query = req.sql.strip()
+    if not query:
+        raise HTTPException(400, "sql is empty")
+    job_config = bigquery.QueryJobConfig(maximum_bytes_billed=100 * 1024 * 1024)
+    try:
+        result = _bq().query(query, job_config=job_config).result(max_results=1000)
+        columns = [field.name for field in result.schema]
+        rows = [dict(row.items()) for row in result]
+        return {"columns": columns, "rows": rows}
+    except (GoogleAPICallError, GoogleAuthError) as e:
         raise HTTPException(502, str(e)) from e
 
 

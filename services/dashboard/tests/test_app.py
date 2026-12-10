@@ -61,6 +61,32 @@ class TestApp(unittest.TestCase):
         self.assertEqual(ctx.exception.status_code, 502)
         self.assertIn("Reauthentication", ctx.exception.detail)
 
+    def test_run_sql_returns_columns_and_rows(self):
+        client = mock.Mock()
+        result = mock.MagicMock()
+        field = mock.Mock()
+        field.name = "n"
+        result.schema = [field]
+        result.__iter__.return_value = iter([{"n": 42}])
+        client.query.return_value.result.return_value = result
+        with mock.patch.object(dash, "_bq", return_value=client):
+            out = dash.run_sql(dash.SqlRequest(sql="SELECT 42 AS n"))
+        self.assertEqual(out, {"columns": ["n"], "rows": [{"n": 42}]})
+
+    def test_run_sql_rejects_empty(self):
+        with self.assertRaises(HTTPException) as ctx:
+            dash.run_sql(dash.SqlRequest(sql="   "))
+        self.assertEqual(ctx.exception.status_code, 400)
+
+    def test_schema_lists_datasets_and_tables(self):
+        client = mock.Mock()
+        ds = mock.Mock(dataset_id="external", reference="ref")
+        t1, t2 = mock.Mock(table_id="ext_run"), mock.Mock(table_id="ext_bar")
+        client.list_datasets.return_value = [ds]
+        client.list_tables.return_value = [t1, t2]
+        with mock.patch.object(dash, "_bq", return_value=client):
+            self.assertEqual(dash.schema(), {"external": ["ext_bar", "ext_run"]})
+
 
 if __name__ == "__main__":
     unittest.main()
