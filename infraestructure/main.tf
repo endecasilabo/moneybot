@@ -219,6 +219,13 @@ resource "google_project_iam_member" "job_bq" {
   member  = "serviceAccount:${google_service_account.job.email}"
 }
 
+# Required by dbt_bigquery_monitoring to read INFORMATION_SCHEMA.JOBS.
+resource "google_project_iam_member" "job_bq_resource_viewer" {
+  project = var.project_id
+  role    = "roles/bigquery.resourceViewer"
+  member  = "serviceAccount:${google_service_account.job.email}"
+}
+
 resource "google_secret_manager_secret_iam_member" "job_alpaca_key" {
   secret_id = google_secret_manager_secret.alpaca_key.id
   role      = "roles/secretmanager.secretAccessor"
@@ -428,6 +435,13 @@ resource "google_bigquery_dataset_iam_member" "dashboard_external_viewer" {
 # Candlesticks reads staging.stg_hourly_bars and staging.stg_daily_bars.
 resource "google_bigquery_dataset_iam_member" "dashboard_staging_viewer" {
   dataset_id = google_bigquery_dataset.layer["staging"].dataset_id
+  role       = "roles/bigquery.dataViewer"
+  member     = "serviceAccount:${google_service_account.dashboard.email}"
+}
+
+# Candlesticks reads intermediate.int_candlesticks.
+resource "google_bigquery_dataset_iam_member" "dashboard_intermediate_viewer" {
+  dataset_id = google_bigquery_dataset.layer["intermediate"].dataset_id
   role       = "roles/bigquery.dataViewer"
   member     = "serviceAccount:${google_service_account.dashboard.email}"
 }
