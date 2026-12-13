@@ -23,6 +23,55 @@ FROM ext_run
 ORDER BY started_at DESC
 LIMIT 50`;
 
+const LAST_RUNS_SQL = `SELECT job, MAX(finished_at) AS finished_at
+FROM ext_run
+WHERE job IN ('hourly_bar', 'daily_bar')
+GROUP BY job`;
+
+const HOURLY_COST_7D_SQL = `WITH hours AS (
+  SELECT hr
+  FROM UNNEST(GENERATE_TIMESTAMP_ARRAY(
+    TIMESTAMP(DATE_SUB(CURRENT_DATE(), INTERVAL 7 DAY)),
+    TIMESTAMP_TRUNC(CURRENT_TIMESTAMP(), HOUR),
+    INTERVAL 1 HOUR
+  )) AS hr
+),
+costs AS (
+  SELECT
+    TIMESTAMP_TRUNC(creation_time, HOUR) AS hr,
+    ROUND(COALESCE(SUM(total_bytes_billed), 0) / POW(1024, 4) * 6.25, 6) AS usd
+  FROM \`region-us\`.INFORMATION_SCHEMA.JOBS
+  WHERE creation_time >= TIMESTAMP(DATE_SUB(CURRENT_DATE(), INTERVAL 7 DAY))
+  GROUP BY 1
+)
+SELECT
+  FORMAT_TIMESTAMP('%m-%d %H:00', hours.hr) AS label,
+  COALESCE(costs.usd, 0) AS bars,
+  0 AS errors
+FROM hours
+LEFT JOIN costs USING (hr)
+ORDER BY hours.hr`;
+
+const DAILY_COST_7D_SQL = `WITH days AS (
+  SELECT d
+  FROM UNNEST(GENERATE_DATE_ARRAY(DATE_SUB(CURRENT_DATE(), INTERVAL 7 DAY), CURRENT_DATE())) AS d
+),
+costs AS (
+  SELECT
+    DATE(creation_time) AS d,
+    ROUND(COALESCE(SUM(total_bytes_billed), 0) / POW(1024, 4) * 6.25, 6) AS usd
+  FROM \`region-us\`.INFORMATION_SCHEMA.JOBS
+  WHERE creation_time >= TIMESTAMP(DATE_SUB(CURRENT_DATE(), INTERVAL 7 DAY))
+  GROUP BY 1
+)
+SELECT
+  FORMAT_DATE('%m-%d', days.d) AS label,
+  COALESCE(costs.usd, 0) AS bars,
+  0 AS errors
+FROM days
+LEFT JOIN costs USING (d)
+ORDER BY days.d`;
+
 const HOURLY_7D_SQL = `WITH hours AS (
   SELECT hr
   FROM UNNEST(GENERATE_TIMESTAMP_ARRAY(
@@ -226,38 +275,18 @@ FROM staging.stg_hourly_bars
 WHERE ts >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 7 DAY)
 ORDER BY symbol`;
 
-// 1H: hourly bars (lookback sliced client-side). 1D: daily bars. 1W/1M: rolled up from daily bars.
+// intermediate.int_candlesticks: one table for 1H/1D/1W/1M, partitioned by bar_date, clustered by timeframe, symbol.
 const barsSql = (symbol: string, interval: BarsInterval) => {
-  if (interval === '1H')
-    return `SELECT UNIX_SECONDS(ts) AS time, open, high, low, close, volume
-FROM staging.stg_hourly_bars
-WHERE symbol = '${symbol}'
-  AND ts >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 90 DAY)
+  const lookback =
+    interval === '1H'
+      ? 'AND bar_date >= DATE_SUB(CURRENT_DATE(), INTERVAL 90 DAY)'
+      : '';
+  return `SELECT UNIX_SECONDS(ts) AS time, \`open\`, high, low, close, volume
+FROM intermediate.int_candlesticks
+WHERE timeframe = '${interval}'
+  AND symbol = '${symbol}'
+  ${lookback}
 ORDER BY ts ASC`;
-  if (interval === '1D')
-    return `SELECT UNIX_SECONDS(CAST(ts AS TIMESTAMP)) AS time, open, high, low, close, volume
-FROM staging.stg_daily_bars
-WHERE symbol = '${symbol}'
-ORDER BY ts ASC`;
-  const part = interval === '1W' ? 'WEEK(MONDAY)' : 'MONTH';
-  return `WITH d AS (
-  SELECT DATE(ts) AS bar_date, open, high, low, close, volume
-  FROM staging.stg_daily_bars
-  WHERE symbol = '${symbol}'
-),
-g AS (
-  SELECT DATE_TRUNC(bar_date, ${part}) AS bucket,
-    ARRAY_AGG(open ORDER BY bar_date LIMIT 1)[OFFSET(0)] AS open,
-    MAX(high) AS high,
-    MIN(low) AS low,
-    ARRAY_AGG(close ORDER BY bar_date DESC LIMIT 1)[OFFSET(0)] AS close,
-    SUM(volume) AS volume
-  FROM d
-  GROUP BY bucket
-)
-SELECT UNIX_SECONDS(CAST(bucket AS TIMESTAMP)) AS time, open, high, low, close, volume
-FROM g
-ORDER BY time`;
 };
 
 const fmtMillions = (v: number) => `${(v / 1e6).toFixed(2)}M`;
@@ -858,6 +887,7 @@ function StepAreaChart({
   fill = '#e5e5e5',
   stroke = '#a3a3a3',
   compact = false,
+  yMax,
 }: {
   title: string;
   rows: SeriesPoint[] | null;
@@ -866,6 +896,7 @@ function StepAreaChart({
   fill?: string;
   stroke?: string;
   compact?: boolean;
+  yMax?: number;
 }) {
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
 
@@ -874,7 +905,7 @@ function StepAreaChart({
   const hClass = compact ? 'h-24' : 'h-48';
   const total = rows ? rows.reduce((acc, r) => acc + r.bars, 0) : 0;
   const totalErrors = rows ? rows.reduce((acc, r) => acc + r.errors, 0) : 0;
-  const maxVal = rows ? Math.max(...rows.map((r) => r.bars), 1) : 1;
+  const maxVal = yMax ?? (rows ? Math.max(...rows.map((r) => r.bars), 1) : 1);
   const hovered = rows && hoverIdx !== null ? rows[hoverIdx] : null;
 
   return (
@@ -919,7 +950,11 @@ function StepAreaChart({
                 <div
                   className={`flex ${hClass} flex-col justify-between text-right font-mono text-[10px] text-muted-foreground`}
                 >
-                  <span>{maxVal.toLocaleString()}</span>
+                  <span>
+                    {maxVal.toLocaleString(undefined, {
+                      maximumFractionDigits: maxVal < 1 ? 4 : 2,
+                    })}
+                  </span>
                   {!compact && (
                     <span>{Math.round(maxVal / 2).toLocaleString()}</span>
                   )}
@@ -1010,6 +1045,7 @@ export default function App() {
   const [localSignedIn, setLocalSignedIn] = useState(false);
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [dataOpen, setDataOpen] = useState(true);
+  const [screenersOpen, setScreenersOpen] = useState(true);
   const [tab, setTab] = useState<Tab>('bars');
   const [schemaOpen, setSchemaOpen] = useState(true);
   const [schema, setSchema] = useState<SchemaMap>({});
@@ -1025,6 +1061,12 @@ export default function App() {
     null,
   );
   const [dailyErrRows, setDailyErrRows] = useState<SeriesPoint[] | null>(null);
+  const [lastRuns, setLastRuns] = useState<{ hourly: string | null; daily: string | null }>({
+    hourly: null,
+    daily: null,
+  });
+  const [hourlyCostRows, setHourlyCostRows] = useState<SeriesPoint[] | null>(null);
+  const [dailyCostRows, setDailyCostRows] = useState<SeriesPoint[] | null>(null);
   const [dashError, setDashError] = useState('');
   const [tickers, setTickers] = useState<string[]>([]);
   const [ticker, setTicker] = useState('');
@@ -1109,6 +1151,32 @@ export default function App() {
             errors: Number(r.errors ?? 0),
           })),
         );
+
+    fetch('/api/sql', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sql: LAST_RUNS_SQL }),
+    })
+      .then((r) => (r.ok ? (r.json() as Promise<QueryResult>) : null))
+      .then((d) => {
+        const hourly = d?.rows.find((r) => r.job === 'hourly_bar')?.finished_at;
+        const daily = d?.rows.find((r) => r.job === 'daily_bar')?.finished_at;
+        setLastRuns({
+          hourly: hourly ? String(hourly) : null,
+          daily: daily ? String(daily) : null,
+        });
+      })
+      .catch(() => setLastRuns({ hourly: null, daily: null }));
+
+    Promise.all([runSeries(HOURLY_COST_7D_SQL), runSeries(DAILY_COST_7D_SQL)])
+      .then(([hc, dc]) => {
+        setHourlyCostRows(hc);
+        setDailyCostRows(dc);
+      })
+      .catch(() => {
+        setHourlyCostRows([]);
+        setDailyCostRows([]);
+      });
 
     Promise.all([
       runSeries(HOURLY_7D_SQL),
@@ -1305,13 +1373,29 @@ QUALIFY ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY checked_at DESC) = 1`;
             )}
             <button
               type="button"
-              onClick={() => setTab('bars')}
-              className={`mt-1 flex w-full items-center rounded-md px-2 py-1.5 text-left font-medium ${
-                tab === 'bars' ? 'bg-muted' : 'hover:bg-muted'
-              }`}
+              onClick={() => setScreenersOpen((v) => !v)}
+              className="mt-1 flex w-full items-center justify-between rounded-md px-2 py-1.5 text-left font-medium hover:bg-muted"
             >
-              Candlesticks
+              <span>Screeners</span>
+              <span className="text-xs text-muted-foreground">
+                {screenersOpen ? '▾' : '▸'}
+              </span>
             </button>
+            {screenersOpen && (
+              <div className="mt-1 space-y-0.5 pl-3">
+                <button
+                  type="button"
+                  onClick={() => setTab('bars')}
+                  className={`flex w-full items-center rounded-md px-2 py-1.5 text-left text-xs font-medium ${
+                    tab === 'bars'
+                      ? 'bg-muted'
+                      : 'text-muted-foreground hover:bg-muted'
+                  }`}
+                >
+                  Candlesticks
+                </button>
+              </div>
+            )}
           </nav>
           <div className="border-t p-3 space-y-2">
             <div className="truncate text-xs text-muted-foreground" title={email || 'local'}>
@@ -1646,35 +1730,97 @@ QUALIFY ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY checked_at DESC) = 1`;
           </main>
         ) : (
           <main className="flex-1 p-6">
-            <div className="mx-auto grid max-w-6xl grid-cols-1 gap-6 lg:grid-cols-2">
-              <StepAreaChart
-                title="Hourly runs (7d)"
-                rows={hourlyRows}
-                error={dashError}
-              />
-              <StepAreaChart
-                title="Daily runs (7d)"
-                rows={dailyRows}
-                error={dashError}
-              />
-              <StepAreaChart
-                title="Hourly run errors (7d)"
-                rows={hourlyErrRows}
-                error={dashError}
-                unit="errors"
-                fill="#fee2e2"
-                stroke="#dc2626"
-                compact
-              />
-              <StepAreaChart
-                title="Daily run errors (7d)"
-                rows={dailyErrRows}
-                error={dashError}
-                unit="errors"
-                fill="#fee2e2"
-                stroke="#dc2626"
-                compact
-              />
+            <div className="mx-auto max-w-6xl space-y-6">
+              <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+                <StepAreaChart
+                  title="Hourly runs - 7 days"
+                  rows={hourlyRows}
+                  error={dashError}
+                />
+                <StepAreaChart
+                  title="Daily runs - 7 days"
+                  rows={dailyRows}
+                  error={dashError}
+                />
+                <StepAreaChart
+                  title="Hourly run errors - 7 days"
+                  rows={hourlyErrRows}
+                  error={dashError}
+                  unit="errors"
+                  fill="#fee2e2"
+                  stroke="#dc2626"
+                  compact
+                />
+                <StepAreaChart
+                  title="Daily run errors - 7 days"
+                  rows={dailyErrRows}
+                  error={dashError}
+                  unit="errors"
+                  fill="#fee2e2"
+                  stroke="#dc2626"
+                  compact
+                />
+                {(() => {
+                  const hMax = hourlyCostRows
+                    ? Math.max(...hourlyCostRows.map((r) => r.bars), 0)
+                    : 0;
+                  const dMax = dailyCostRows
+                    ? Math.max(...dailyCostRows.map((r) => r.bars), 0)
+                    : 0;
+                  const hTotal = hourlyCostRows
+                    ? hourlyCostRows.reduce((s, r) => s + r.bars, 0)
+                    : null;
+                  const dTotal = dailyCostRows
+                    ? dailyCostRows.reduce((s, r) => s + r.bars, 0)
+                    : null;
+                  return (
+                    <>
+                      <StepAreaChart
+                        title={`Hourly cost - 7 days${hTotal !== null ? ` ($${hTotal.toFixed(4)})` : ''}`}
+                        rows={hourlyCostRows}
+                        error={dashError}
+                        unit="USD"
+                        yMax={hMax > 0 ? hMax * 1.25 : 0.0001}
+                        compact
+                      />
+                      <StepAreaChart
+                        title={`Daily cost - 7 days${dTotal !== null ? ` ($${dTotal.toFixed(4)})` : ''}`}
+                        rows={dailyCostRows}
+                        error={dashError}
+                        unit="USD"
+                        yMax={dMax > 0 ? dMax * 1.25 : 0.0001}
+                        compact
+                      />
+                    </>
+                  );
+                })()}
+              </div>
+              {(lastRuns.hourly || lastRuns.daily) && (
+                <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+                  {(
+                    [
+                      ['Hourly lag', lastRuns.hourly],
+                      ['Daily lag', lastRuns.daily],
+                    ] as const
+                  ).map(([label, ts]) => {
+                    if (!ts) return null;
+                    const d = new Date(ts);
+                    if (Number.isNaN(d.getTime())) return null;
+                    const lagH = Math.max(0, (Date.now() - d.getTime()) / 3600000);
+                    return (
+                      <div
+                        key={label}
+                        className="flex items-center justify-between rounded-lg border bg-card px-4 py-2.5 text-xs text-muted-foreground"
+                      >
+                        <span>{label}</span>
+                        <span className="font-mono font-medium text-foreground">
+                          {lagH.toFixed(1)} h
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
             </div>
           </main>
         )}

@@ -7,7 +7,12 @@ model-paths: ["models"]
 macro-paths: ["macros"]
 clean-targets: ["target", "dbt_packages", "logs"]
 
+vars:
+  bq_region: "US"
+
 models:
+  dbt_bigquery_monitoring:
+    +schema: dbt_bigquery_monitoring
   moneybot:
     +materialized: view
     staging:
