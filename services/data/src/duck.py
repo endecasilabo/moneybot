@@ -16,18 +16,18 @@ WORK = Path("/tmp/dbt/ui_project")
 STAGE = Path("/tmp/dbt/stage")
 OUT = Path("/tmp/dbt/dashboard.duckdb")
 BLOB_NAME = "dashboard.duckdb"
-SQL_DIR = Path(__file__).resolve().parents[1] / "duck"
+DUCK_DIR = Path(__file__).resolve().parents[1] / "duck"
 
 
-class UiDbJob:
+class DuckJob:
     """Stages every .sql file in duck/ from BigQuery to Parquet, builds DuckDB via dbt, and uploads to GCS."""
 
     @staticmethod
     def run(client: Client, project: Path) -> str:
         bucket_name = DB.require_env("UI_BUCKET")
-        sql_files = sorted(SQL_DIR.glob("*.sql"))
+        sql_files = sorted(DUCK_DIR.glob("*.sql"))
         if not sql_files:
-            raise RuntimeError(f"no .sql files found in {SQL_DIR}")
+            raise RuntimeError(f"no .sql files found in {DUCK_DIR}")
 
         shutil.rmtree(STAGE, ignore_errors=True)
         STAGE.mkdir(parents=True, exist_ok=True)
@@ -67,4 +67,4 @@ class UiDbJob:
             str(OUT)
         )
         size_kb = OUT.stat().st_size // 1024
-        return f"ui_db={size_kb}KB"
+        return f"duck={size_kb}KB"

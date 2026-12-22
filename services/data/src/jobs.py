@@ -10,7 +10,7 @@ from src.assets import Assets
 from src.bars import Bars
 from src.db import DB
 from src.dbt import DbtJob
-from src.ui_db import UiDbJob
+from src.duck import DuckJob
 
 
 class Spec:
@@ -332,7 +332,7 @@ class Job:
                 if spec.kind == "dbt":
                     detail = DbtJob.run(Config.path().parent / "dbt")
                 elif spec.kind == "ui":
-                    detail = UiDbJob.run(client, Config.path().parent / "dbt")
+                    detail = DuckJob.run(client, Config.path().parent / "dbt")
                 elif spec.kind == "asset":
                     detail = AssetJob.run(client, cfg, spec)
                 else:
