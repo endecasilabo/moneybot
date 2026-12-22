@@ -46,7 +46,12 @@ class TestConfig(unittest.TestCase):
             calls = Config.load().calls("hourly")
         self.assertEqual(
             [(call.spec.name, call.spec.kind) for call in calls],
-            [("asset", "asset"), ("hourly_bar", "bars"), ("dbt_build", "dbt")],
+            [
+                ("asset", "asset"),
+                ("hourly_bar", "bars"),
+                ("dbt_build", "dbt"),
+                ("ui_build", "ui"),
+            ],
         )
 
     def test_daily_run_builds_dbt_only_after_the_bars(self) -> None:
@@ -55,7 +60,7 @@ class TestConfig(unittest.TestCase):
             calls = Config.load().calls("daily")
         self.assertEqual(
             [(call.spec.name, call.spec.kind) for call in calls],
-            [("daily_bar", "bars"), ("dbt_build", "dbt")],
+            [("daily_bar", "bars"), ("dbt_build", "dbt"), ("ui_build", "ui")],
         )
 
     def test_dbt_run_has_one_job_and_no_symbols(self) -> None:

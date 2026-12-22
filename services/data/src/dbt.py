@@ -26,7 +26,17 @@ class DbtJob:
             "--log-path",
             "/tmp/dbt/logs",
         ]
-        build = dbtRunner().invoke(["build", *project_flags, *build_flags])
+        build = dbtRunner().invoke(
+            [
+                "build",
+                "--target",
+                "bigquery",
+                "--exclude",
+                "path:models/mart",
+                *project_flags,
+                *build_flags,
+            ]
+        )
         if not build.success:
             raise RuntimeError(
                 f"dbt build failed: {build.exception or 'a model or test failed, see logs'}"

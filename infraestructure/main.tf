@@ -289,6 +289,10 @@ resource "google_cloud_run_v2_job" "bot" {
           value = var.bq_location
         }
         env {
+          name  = "UI_BUCKET"
+          value = google_storage_bucket.ui.name
+        }
+        env {
           name = "ALPACA_KEY"
           value_source {
             secret_key_ref {
@@ -453,6 +457,25 @@ resource "google_bigquery_dataset_iam_member" "dashboard_intermediate_viewer" {
   member     = "serviceAccount:${google_service_account.dashboard.email}"
 }
 
+resource "google_storage_bucket" "ui" {
+  name                        = "${var.project_id}-moneybot-ui"
+  location                    = var.bq_location
+  uniform_bucket_level_access = true
+  depends_on                  = [time_sleep.ready]
+}
+
+resource "google_storage_bucket_iam_member" "job_ui_writer" {
+  bucket = google_storage_bucket.ui.name
+  role   = "roles/storage.objectAdmin"
+  member = "serviceAccount:${google_service_account.job.email}"
+}
+
+resource "google_storage_bucket_iam_member" "dashboard_ui_reader" {
+  bucket = google_storage_bucket.ui.name
+  role   = "roles/storage.objectViewer"
+  member = "serviceAccount:${google_service_account.dashboard.email}"
+}
+
 resource "google_cloud_run_v2_service" "dashboard" {
   provider            = google-beta
   count               = local.dashboard_on ? 1 : 0
@@ -483,6 +506,10 @@ resource "google_cloud_run_v2_service" "dashboard" {
       env {
         name  = "BQ_LOCATION"
         value = var.bq_location
+      }
+      env {
+        name  = "UI_BUCKET"
+        value = google_storage_bucket.ui.name
       }
     }
   }

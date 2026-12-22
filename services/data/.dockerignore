@@ -9,6 +9,8 @@
 !src/
 !src/*.py
 !src/**/*.py
+!sql/
+!sql/*.sql
 !dbt/
 !dbt/dbt_project.yml
 !dbt/profiles.yml

@@ -1,3 +1,5 @@
+duckdb==1.2.2
 fastapi==0.115.12
 google-cloud-bigquery==3.47.0
+google-cloud-storage==3.1.0
 uvicorn==0.55.0

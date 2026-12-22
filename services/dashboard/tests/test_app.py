@@ -1,7 +1,10 @@
 import os
+import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
+import duckdb
 from fastapi import HTTPException
 from google.api_core.exceptions import Forbidden
 from google.auth.exceptions import RefreshError
@@ -86,6 +89,25 @@ class TestApp(unittest.TestCase):
         client.list_tables.return_value = [t1, t2]
         with mock.patch.object(dash, "_bq", return_value=client):
             self.assertEqual(dash.schema(), {"external": ["ext_bar", "ext_run"]})
+
+    def test_run_ui_sql_queries_local_duckdb(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "dashboard.duckdb"
+            with duckdb.connect(str(db)) as con:
+                con.execute(
+                    "CREATE TABLE ui_tickers AS SELECT 'SPY' AS symbol, 'ETF' AS asset_type"
+                )
+            with mock.patch.dict(os.environ, {"DUCKDB_PATH": str(db)}):
+                out = dash.run_ui_sql(
+                    dash.SqlRequest(sql="SELECT symbol, asset_type FROM ui_tickers")
+                )
+        self.assertEqual(
+            out,
+            {
+                "columns": ["symbol", "asset_type"],
+                "rows": [{"symbol": "SPY", "asset_type": "ETF"}],
+            },
+        )
 
 
 if __name__ == "__main__":
