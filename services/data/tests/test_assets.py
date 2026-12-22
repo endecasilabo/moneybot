@@ -43,6 +43,31 @@ class TestAssets(unittest.TestCase):
         self.assertIs(row["fractionable"], True)
         self.assertIsInstance(row["checked_at"], datetime)
 
+    def test_collect_many_fetches_once_and_skips_missing(self) -> None:
+        spy = SimpleNamespace(
+            symbol="SPY",
+            name="SPDR S&P 500 ETF Trust",
+            exchange="ARCA",
+            asset_class=AssetClass.US_EQUITY,
+            status=AssetStatus.ACTIVE,
+            tradable=True,
+            marginable=True,
+            shortable=True,
+            easy_to_borrow=True,
+            fractionable=True,
+        )
+        with (
+            patch("src.assets.TradingClient") as ctor,
+            patch("src.assets.DB.insert") as insert,
+        ):
+            ctor.return_value.get_all_assets.return_value = [spy]
+            count = Assets.collect_many(
+                ["SPY", "UNKNOWN"], "ext_asset", str(SCHEMA), object(), "key", "secret"
+            )
+        self.assertEqual(count, 1)
+        ctor.return_value.get_all_assets.assert_called_once()
+        self.assertEqual(len(insert.call_args.args[3]), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
