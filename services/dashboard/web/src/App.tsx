@@ -1067,6 +1067,7 @@ export default function App() {
   });
   const [hourlyCostRows, setHourlyCostRows] = useState<SeriesPoint[] | null>(null);
   const [dailyCostRows, setDailyCostRows] = useState<SeriesPoint[] | null>(null);
+  const [costError, setCostError] = useState('');
   const [dashError, setDashError] = useState('');
   const [tickers, setTickers] = useState<string[]>([]);
   const [ticker, setTicker] = useState('');
@@ -1172,10 +1173,12 @@ export default function App() {
       .then(([hc, dc]) => {
         setHourlyCostRows(hc);
         setDailyCostRows(dc);
+        setCostError('');
       })
-      .catch(() => {
+      .catch((e: Error) => {
         setHourlyCostRows([]);
         setDailyCostRows([]);
+        setCostError(e.message);
       });
 
     Promise.all([
@@ -1778,7 +1781,7 @@ QUALIFY ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY checked_at DESC) = 1`;
                       <StepAreaChart
                         title={`Hourly cost - 7 days${hTotal !== null ? ` ($${hTotal.toFixed(4)})` : ''}`}
                         rows={hourlyCostRows}
-                        error={dashError}
+                        error={costError}
                         unit="USD"
                         yMax={hMax > 0 ? hMax * 1.25 : 0.0001}
                         compact
@@ -1786,7 +1789,7 @@ QUALIFY ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY checked_at DESC) = 1`;
                       <StepAreaChart
                         title={`Daily cost - 7 days${dTotal !== null ? ` ($${dTotal.toFixed(4)})` : ''}`}
                         rows={dailyCostRows}
-                        error={dashError}
+                        error={costError}
                         unit="USD"
                         yMax={dMax > 0 ? dMax * 1.25 : 0.0001}
                         compact

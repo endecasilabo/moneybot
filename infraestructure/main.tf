@@ -426,6 +426,13 @@ resource "google_project_iam_member" "dashboard_bq_job_user" {
   member  = "serviceAccount:${google_service_account.dashboard.email}"
 }
 
+# Needed to query region-us.INFORMATION_SCHEMA.JOBS for 7-day cost charts.
+resource "google_project_iam_member" "dashboard_bq_resource_viewer" {
+  project = var.project_id
+  role    = "roles/bigquery.resourceViewer"
+  member  = "serviceAccount:${google_service_account.dashboard.email}"
+}
+
 resource "google_bigquery_dataset_iam_member" "dashboard_external_viewer" {
   dataset_id = google_bigquery_dataset.layer["external"].dataset_id
   role       = "roles/bigquery.dataViewer"
