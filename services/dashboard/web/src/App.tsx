@@ -25,8 +25,60 @@ LIMIT 50`;
 
 const LAST_RUNS_SQL = `SELECT job, MAX(finished_at) AS finished_at
 FROM ext_run
-WHERE job IN ('hourly_bar', 'daily_bar')
+WHERE job IN ('hourly_bar', 'daily_bar') AND status = 'ok'
 GROUP BY job`;
+
+const ET_FMT = new Intl.DateTimeFormat('en-US', {
+  timeZone: 'America/New_York',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+  hour: '2-digit',
+  minute: '2-digit',
+  weekday: 'short',
+  hour12: false,
+});
+
+function etParts(d: Date) {
+  const m: Record<string, string> = {};
+  for (const p of ET_FMT.formatToParts(d)) m[p.type] = p.value;
+  return {
+    y: Number(m.year),
+    mo: Number(m.month),
+    day: Number(m.day),
+    hour: Number(m.hour) % 24,
+    min: Number(m.minute),
+    wd: m.weekday,
+  };
+}
+
+function etToUtc(y: number, mo: number, day: number, hour: number, min: number): Date {
+  const guess = Date.UTC(y, mo - 1, day, hour + 5, min);
+  const p = etParts(new Date(guess));
+  return new Date(guess + ((hour - p.hour) * 60 + (min - p.min)) * 60000);
+}
+
+// Schedule lag in hours against Cloud Scheduler crons (America/New_York):
+// hourly: 35 10-16 * * 1-5, daily: 35 0 * * *.
+function scheduleLagHours(kind: 'hourly' | 'daily', lastFinished: Date, now = new Date()): number {
+  const p = etParts(now);
+  let expected: Date;
+  if (kind === 'daily') {
+    const day = p.hour > 0 || p.min >= 35 ? p.day : p.day - 1;
+    expected = etToUtc(p.y, p.mo, day, 0, 35);
+  } else {
+    const isWeekday = p.wd !== 'Sat' && p.wd !== 'Sun';
+    if (isWeekday && (p.hour > 10 || (p.hour === 10 && p.min >= 35))) {
+      const slotHour = Math.min(16, p.min >= 35 ? p.hour : p.hour - 1);
+      expected = etToUtc(p.y, p.mo, p.day, slotHour, 35);
+    } else {
+      const back = p.wd === 'Mon' ? 3 : p.wd === 'Sun' ? 2 : 1;
+      expected = etToUtc(p.y, p.mo, p.day - back, 16, 35);
+    }
+  }
+  if (lastFinished.getTime() >= expected.getTime()) return 0;
+  return Math.max(0, (now.getTime() - expected.getTime()) / 3600000);
+}
 
 const HOURLY_COST_7D_SQL = `WITH hours AS (
   SELECT hr
@@ -90,8 +142,8 @@ counts AS (
 errs AS (
   SELECT TIMESTAMP_TRUNC(started_at, HOUR) AS hr, COUNT(*) AS errors
   FROM ext_run
-  WHERE job = 'hourly_bar'
-    AND status != 'ok'
+  WHERE job IN ('asset', 'hourly_bar', 'hourly_backfill', 'dbt_build')
+    AND status = 'error'
     AND started_at >= TIMESTAMP_TRUNC(TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 7 DAY), HOUR)
   GROUP BY 1
 )
@@ -118,8 +170,8 @@ counts AS (
 errs AS (
   SELECT DATE(started_at) AS d, COUNT(*) AS errors
   FROM ext_run
-  WHERE job = 'daily_bar'
-    AND status != 'ok'
+  WHERE job IN ('daily_bar', 'daily_backfill', 'dbt_build')
+    AND status = 'error'
     AND started_at >= TIMESTAMP(DATE_SUB(CURRENT_DATE(), INTERVAL 7 DAY))
   GROUP BY 1
 )
@@ -129,50 +181,6 @@ SELECT
   COALESCE(errs.errors, 0) AS errors
 FROM days
 LEFT JOIN counts USING (d)
-LEFT JOIN errs USING (d)
-ORDER BY days.d ASC`;
-
-const HOURLY_ERRORS_7D_SQL = `WITH hours AS (
-  SELECT hr
-  FROM UNNEST(GENERATE_TIMESTAMP_ARRAY(
-    TIMESTAMP_TRUNC(TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 7 DAY), HOUR),
-    TIMESTAMP_TRUNC(CURRENT_TIMESTAMP(), HOUR),
-    INTERVAL 1 HOUR
-  )) AS hr
-),
-errs AS (
-  SELECT TIMESTAMP_TRUNC(started_at, HOUR) AS hr, COUNT(*) AS bars
-  FROM ext_run
-  WHERE job = 'hourly_bar'
-    AND status != 'ok'
-    AND started_at >= TIMESTAMP_TRUNC(TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 7 DAY), HOUR)
-  GROUP BY 1
-)
-SELECT
-  FORMAT_TIMESTAMP('%m-%d %H:00', hours.hr) AS label,
-  COALESCE(errs.bars, 0) AS bars,
-  0 AS errors
-FROM hours
-LEFT JOIN errs USING (hr)
-ORDER BY hours.hr ASC`;
-
-const DAILY_ERRORS_7D_SQL = `WITH days AS (
-  SELECT d
-  FROM UNNEST(GENERATE_DATE_ARRAY(DATE_SUB(CURRENT_DATE(), INTERVAL 7 DAY), CURRENT_DATE())) AS d
-),
-errs AS (
-  SELECT DATE(started_at) AS d, COUNT(*) AS bars
-  FROM ext_run
-  WHERE job = 'daily_bar'
-    AND status != 'ok'
-    AND started_at >= TIMESTAMP(DATE_SUB(CURRENT_DATE(), INTERVAL 7 DAY))
-  GROUP BY 1
-)
-SELECT
-  FORMAT_DATE('%m-%d', days.d) AS label,
-  COALESCE(errs.bars, 0) AS bars,
-  0 AS errors
-FROM days
 LEFT JOIN errs USING (d)
 ORDER BY days.d ASC`;
 
@@ -270,11 +278,6 @@ const INDICATORS: { key: Indicator; label: string; tip: string }[] = [
   },
 ];
 
-const TICKERS_SQL = `SELECT DISTINCT symbol
-FROM staging.stg_hourly_bars
-WHERE ts >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 7 DAY)
-ORDER BY symbol`;
-
 // intermediate.int_candlesticks: one table for 1H/1D/1W/1M, partitioned by bar_date, clustered by timeframe, symbol.
 const barsSql = (symbol: string, interval: BarsInterval) => {
   const lookback =
@@ -287,6 +290,23 @@ WHERE timeframe = '${interval}'
   AND symbol = '${symbol}'
   ${lookback}
 ORDER BY ts ASC`;
+};
+
+const queryUi = async (duckSql: string, bqSql: string): Promise<QueryResult> => {
+  const res = await fetch('/api/ui/sql', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ sql: duckSql }),
+  });
+  if (res.ok) return res.json() as Promise<QueryResult>;
+  if (res.status !== 503) throw new Error(await res.text());
+  const fb = await fetch('/api/sql', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ sql: bqSql }),
+  });
+  if (!fb.ok) throw new Error(await fb.text());
+  return fb.json() as Promise<QueryResult>;
 };
 
 const fmtMillions = (v: number) => `${(v / 1e6).toFixed(2)}M`;
@@ -1057,10 +1077,6 @@ export default function App() {
   const [error, setError] = useState('');
   const [hourlyRows, setHourlyRows] = useState<SeriesPoint[] | null>(null);
   const [dailyRows, setDailyRows] = useState<SeriesPoint[] | null>(null);
-  const [hourlyErrRows, setHourlyErrRows] = useState<SeriesPoint[] | null>(
-    null,
-  );
-  const [dailyErrRows, setDailyErrRows] = useState<SeriesPoint[] | null>(null);
   const [lastRuns, setLastRuns] = useState<{ hourly: string | null; daily: string | null }>({
     hourly: null,
     daily: null,
@@ -1069,7 +1085,10 @@ export default function App() {
   const [dailyCostRows, setDailyCostRows] = useState<SeriesPoint[] | null>(null);
   const [costError, setCostError] = useState('');
   const [dashError, setDashError] = useState('');
-  const [tickers, setTickers] = useState<string[]>([]);
+  const [tickerMeta, setTickerMeta] = useState<
+    { symbol: string; assetType: string }[]
+  >([]);
+  const [assetType, setAssetType] = useState('ETF');
   const [ticker, setTicker] = useState('');
   const [barsDays, setBarsDays] = useState(90);
   const [barsInterval, setBarsInterval] = useState<BarsInterval>('1D');
@@ -1135,30 +1154,16 @@ export default function App() {
   useEffect(() => {
     if (!signedIn || tab !== 'health') return;
     setDashError('');
-    const runSeries = (q: string) =>
-      fetch('/api/sql', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ sql: q }),
-      })
-        .then(async (r) => {
-          if (!r.ok) throw new Error(await r.text());
-          return r.json() as Promise<QueryResult>;
-        })
-        .then((d) =>
-          d.rows.map((r) => ({
-            label: String(r.label ?? ''),
-            bars: Number(r.bars ?? 0),
-            errors: Number(r.errors ?? 0),
-          })),
-        );
+    const runSeries = (duckSql: string, bqSql: string) =>
+      queryUi(duckSql, bqSql).then((d) =>
+        d.rows.map((r) => ({
+          label: String(r.label ?? ''),
+          bars: Number(r.bars ?? 0),
+          errors: Number(r.errors ?? 0),
+        })),
+      );
 
-    fetch('/api/sql', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ sql: LAST_RUNS_SQL }),
-    })
-      .then((r) => (r.ok ? (r.json() as Promise<QueryResult>) : null))
+    queryUi('SELECT job, finished_at FROM mart.mart_last_runs', LAST_RUNS_SQL)
       .then((d) => {
         const hourly = d?.rows.find((r) => r.job === 'hourly_bar')?.finished_at;
         const daily = d?.rows.find((r) => r.job === 'daily_bar')?.finished_at;
@@ -1169,7 +1174,10 @@ export default function App() {
       })
       .catch(() => setLastRuns({ hourly: null, daily: null }));
 
-    Promise.all([runSeries(HOURLY_COST_7D_SQL), runSeries(DAILY_COST_7D_SQL)])
+    Promise.all([
+      runSeries('SELECT label, bars, errors FROM mart.mart_costs_hourly', HOURLY_COST_7D_SQL),
+      runSeries('SELECT label, bars, errors FROM mart.mart_costs_daily', DAILY_COST_7D_SQL),
+    ])
       .then(([hc, dc]) => {
         setHourlyCostRows(hc);
         setDailyCostRows(dc);
@@ -1182,57 +1190,72 @@ export default function App() {
       });
 
     Promise.all([
-      runSeries(HOURLY_7D_SQL),
-      runSeries(DAILY_7D_SQL),
-      runSeries(HOURLY_ERRORS_7D_SQL),
-      runSeries(DAILY_ERRORS_7D_SQL),
+      runSeries('SELECT label, bars, errors FROM mart.mart_runs_hourly', HOURLY_7D_SQL),
+      runSeries('SELECT label, bars, errors FROM mart.mart_runs_daily', DAILY_7D_SQL),
     ])
-      .then(([h, d, he, de]) => {
+      .then(([h, d]) => {
         setHourlyRows(h);
         setDailyRows(d);
-        setHourlyErrRows(he);
-        setDailyErrRows(de);
       })
       .catch((e) => setDashError(String(e instanceof Error ? e.message : e)));
   }, [signedIn, tab]);
 
+  const assetTypes = useMemo(() => {
+    const found = [...new Set(tickerMeta.map((t) => t.assetType))].sort();
+    return ['All', ...(found.includes('ETF') ? ['ETF'] : []), ...found.filter((t) => t !== 'ETF')];
+  }, [tickerMeta]);
+
+  const tickers = useMemo(
+    () =>
+      tickerMeta
+        .filter((t) => assetType === 'All' || t.assetType === assetType)
+        .map((t) => t.symbol),
+    [tickerMeta, assetType],
+  );
+
   useEffect(() => {
-    if (!signedIn || tab !== 'bars' || tickers.length > 0) return;
-    const runQ = (q: string) =>
-      fetch('/api/sql', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ sql: q }),
-      }).then(async (r) => {
-        if (!r.ok) throw new Error(await r.text());
-        return r.json() as Promise<QueryResult>;
-      });
-    const assetsQ = `SELECT symbol, name, exchange
+    if (tickers.length === 0) return;
+    setTicker((prev) =>
+      tickers.includes(prev) ? prev : tickers.includes('SPY') ? 'SPY' : tickers[0],
+    );
+  }, [tickers]);
+
+  useEffect(() => {
+    if (!signedIn || tab !== 'bars' || tickerMeta.length > 0) return;
+    const duckTickers =
+      'SELECT symbol, name, exchange, asset_type FROM mart.mart_tickers ORDER BY symbol';
+    const bqTickers = `SELECT symbol, name, exchange,
+  IF(
+    REGEXP_CONTAINS(UPPER(name), r'ETF|\\bETC\\b|\\bETN\\b|TRUST'),
+    'ETF',
+    INITCAP(REPLACE(asset_class, '_', ' '))
+  ) AS asset_type
 FROM ext_asset
-QUALIFY ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY checked_at DESC) = 1`;
-    Promise.all([runQ(TICKERS_SQL), runQ(assetsQ).catch(() => null)])
-      .then(([tickerData, assetsData]) => {
-        const list = tickerData.rows
-          .map((r) => String(r.symbol ?? ''))
-          .filter(Boolean);
-        setTickers(list);
-        if (list.length > 0)
-          setTicker((prev) => prev || (list.includes('SPY') ? 'SPY' : list[0]));
-        if (assetsData) {
-          const map: Record<string, { name: string; exchange: string }> = {};
-          for (const r of assetsData.rows) {
-            const sym = String(r.symbol ?? '');
-            if (sym)
-              map[sym] = {
-                name: String(r.name ?? ''),
-                exchange: String(r.exchange ?? ''),
-              };
-          }
-          setAssetsMap(map);
+QUALIFY ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY checked_at DESC) = 1
+ORDER BY symbol`;
+    queryUi(duckTickers, bqTickers)
+      .then((data) => {
+        setTickerMeta(
+          data.rows
+            .map((r) => ({
+              symbol: String(r.symbol ?? ''),
+              assetType: String(r.asset_type ?? '') || 'ETF',
+            }))
+            .filter((t) => t.symbol),
+        );
+        const map: Record<string, { name: string; exchange: string }> = {};
+        for (const r of data.rows) {
+          const sym = String(r.symbol ?? '');
+          if (sym)
+            map[sym] = {
+              name: String(r.name ?? ''),
+              exchange: String(r.exchange ?? ''),
+            };
         }
+        setAssetsMap(map);
       })
       .catch((e) => setBarsError(String(e instanceof Error ? e.message : e)));
-  }, [signedIn, tab, tickers.length]);
+  }, [signedIn, tab, tickerMeta.length]);
 
   useEffect(() => {
     if (
@@ -1251,15 +1274,11 @@ QUALIFY ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY checked_at DESC) = 1`;
     }
     let cancelled = false;
     setBarRows(null);
-    fetch('/api/sql', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ sql: barsSql(ticker, barsInterval) }),
-    })
-      .then(async (r) => {
-        if (!r.ok) throw new Error(await r.text());
-        return r.json() as Promise<QueryResult>;
-      })
+    const duckBars = `SELECT time, open, high, low, close, volume
+FROM mart.mart_candlesticks
+WHERE timeframe = '${barsInterval}' AND symbol = '${ticker}'
+ORDER BY time ASC`;
+    queryUi(duckBars, barsSql(ticker, barsInterval))
       .then((barsData) => {
         if (cancelled) return;
         const bars = barsData.rows.map((r) => ({
@@ -1567,6 +1586,31 @@ QUALIFY ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY checked_at DESC) = 1`;
               <div className="flex flex-wrap items-center gap-3">
                 <div className="relative inline-flex items-center">
                   <select
+                    aria-label="Asset type"
+                    value={assetType}
+                    onChange={(e) => setAssetType(e.target.value)}
+                    className="h-8 appearance-none rounded-md border bg-background pl-2.5 pr-7 text-xs cursor-pointer hover:bg-muted/60 focus:outline-none"
+                  >
+                    {assetTypes.map((t) => (
+                      <option key={t} value={t}>
+                        {t}
+                      </option>
+                    ))}
+                  </select>
+                  <svg
+                    viewBox="0 0 16 16"
+                    className="pointer-events-none absolute right-2 h-3.5 w-3.5 text-muted-foreground"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="1.75"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  >
+                    <path d="M4.5 6.5 8 10l3.5-3.5" />
+                  </svg>
+                </div>
+                <div className="relative inline-flex items-center">
+                  <select
                     aria-label="Ticker"
                     value={ticker}
                     onChange={(e) => setTicker(e.target.value)}
@@ -1745,24 +1789,6 @@ QUALIFY ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY checked_at DESC) = 1`;
                   rows={dailyRows}
                   error={dashError}
                 />
-                <StepAreaChart
-                  title="Hourly run errors - 7 days"
-                  rows={hourlyErrRows}
-                  error={dashError}
-                  unit="errors"
-                  fill="#fee2e2"
-                  stroke="#dc2626"
-                  compact
-                />
-                <StepAreaChart
-                  title="Daily run errors - 7 days"
-                  rows={dailyErrRows}
-                  error={dashError}
-                  unit="errors"
-                  fill="#fee2e2"
-                  stroke="#dc2626"
-                  compact
-                />
                 {(() => {
                   const hMax = hourlyCostRows
                     ? Math.max(...hourlyCostRows.map((r) => r.bars), 0)
@@ -1802,14 +1828,14 @@ QUALIFY ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY checked_at DESC) = 1`;
                 <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
                   {(
                     [
-                      ['Hourly lag', lastRuns.hourly],
-                      ['Daily lag', lastRuns.daily],
+                      ['Hourly lag', 'hourly', lastRuns.hourly],
+                      ['Daily lag', 'daily', lastRuns.daily],
                     ] as const
-                  ).map(([label, ts]) => {
+                  ).map(([label, kind, ts]) => {
                     if (!ts) return null;
                     const d = new Date(ts);
                     if (Number.isNaN(d.getTime())) return null;
-                    const lagH = Math.max(0, (Date.now() - d.getTime()) / 3600000);
+                    const lagH = scheduleLagHours(kind, d);
                     return (
                       <div
                         key={label}

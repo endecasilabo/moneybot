@@ -13,6 +13,25 @@ vars:
 models:
   dbt_bigquery_monitoring:
     +schema: dbt_bigquery_monitoring
+    # Disabled: project does not grant bigquery.config.update and TABLE_STORAGE is not enabled.
+    information_schema:
+      configuration:
+        information_schema_project_options_changes:
+          +enabled: false
+        information_schema_organization_options_changes:
+          +enabled: false
+    monitoring:
+      base:
+        storage_with_cost:
+          +enabled: false
+        table_and_storage_with_cost:
+          +enabled: false
+      storage:
+        +enabled: false
+      global:
+        datamart:
+          project_cost_summary:
+            +enabled: false
   moneybot:
     +materialized: view
     staging:

@@ -10,13 +10,14 @@ from src.assets import Assets
 from src.bars import Bars
 from src.db import DB
 from src.dbt import DbtJob
+from src.duck import DuckJob
 
 
 class Spec:
     """One job from config.yml, with its symbols filled in by the run that uses it."""
 
     _FIELDS = ("schema", "run", "bars")
-    _KINDS = ("bars", "backfill", "asset", "dbt")
+    _KINDS = ("bars", "backfill", "asset", "dbt", "ui")
 
     def __init__(
         self,
@@ -234,7 +235,7 @@ class Config:
                 refs = job_body.get("symbols") if isinstance(job_body, dict) else None
                 symbols = (
                     []
-                    if spec.kind == "dbt"
+                    if spec.kind in ("dbt", "ui")
                     else cls._resolve(groups, refs, f"{name}.{job_name}")
                 )
                 calls.append(Call(spec.with_symbols(symbols)))
@@ -258,8 +259,8 @@ class Config:
         kind = body.get("kind", "bars")
         if kind not in Spec._KINDS:
             raise SystemExit(f"{name}.kind must be one of {list(Spec._KINDS)}")
-        if kind == "dbt":
-            # dbt has no bars, schema, or symbols. It only needs the run table for its status row.
+        if kind in ("dbt", "ui"):
+            # dbt / ui have no bars, schema, or symbols. They only need the run table for their status row.
             run = cls._strings(body, name, ("run",))["run"]
             return Spec(
                 name.strip(),
@@ -330,6 +331,8 @@ class Job:
             try:
                 if spec.kind == "dbt":
                     detail = DbtJob.run(Config.path().parent / "dbt")
+                elif spec.kind == "ui":
+                    detail = DuckJob.run(client, Config.path().parent / "dbt")
                 elif spec.kind == "asset":
                     detail = AssetJob.run(client, cfg, spec)
                 else:

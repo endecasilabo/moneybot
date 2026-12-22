@@ -53,6 +53,9 @@ services/**/.venv/
 !services/data/dbt/models/**/*.yml
 !services/data/dbt/macros/
 !services/data/dbt/macros/*.sql
+services/**/dbt_packages/
+!services/data/duck/
+!services/data/duck/*.sql
 
 # infraestructure
 !infraestructure/*.tf
