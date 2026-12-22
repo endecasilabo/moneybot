@@ -63,6 +63,9 @@ jobs:
   dbt_build:
     kind: dbt                         # Runs `dbt build` (models and tests) on the dbt project in the image. No symbols
     run: ext_run                      # Same status row as the data jobs
+  ui_build:
+    kind: ui                          # Builds UI-only DuckDB via dbt duckdb target and uploads to GCS
+    run: ext_run
 
 # Runs. python entrypoint.py hourly executes each job below, in order.
 # symbols lists groups from the symbols section. The job runs once per ticker in those groups.
@@ -77,6 +80,7 @@ runs:
         symbols:
           - symbols.etf
       dbt_build: {}
+      ui_build: {}
   # Scheduled daily run. Cloud Run job moneybot-job-data-daily, cron in variables.tf. Daily bars for the etf universe, then dbt build.
   daily:
     jobs:
@@ -84,6 +88,7 @@ runs:
         symbols:
           - symbols.etf
       dbt_build: {}
+      ui_build: {}
   # Manual: gcloud run jobs execute moneybot-job-data-hourly --args=etf. Use --task-timeout for a long backfill.
   etf:
     jobs:
@@ -100,6 +105,10 @@ runs:
   dbt:
     jobs:
       dbt_build: {}
+  # Manual, ui DuckDB refresh alone: gcloud run jobs execute moneybot-job-data-hourly --args=ui
+  ui:
+    jobs:
+      ui_build: {}
   # Manual: gcloud run jobs execute moneybot-job-data-backfill. That Cloud Run job runs this.
   backfill:
     jobs:

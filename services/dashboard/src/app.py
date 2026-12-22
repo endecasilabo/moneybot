@@ -9,15 +9,17 @@ On Cloud Run the client uses the moneybot-dashboard service account. Locally it 
 """
 
 import os
+import threading
 import time
 from functools import lru_cache
 from pathlib import Path
 
+import duckdb
 from fastapi import FastAPI, Header, HTTPException, Query
 from fastapi.staticfiles import StaticFiles
-from google.api_core.exceptions import GoogleAPICallError
+from google.api_core.exceptions import GoogleAPICallError, NotFound
 from google.auth.exceptions import GoogleAuthError
-from google.cloud import bigquery
+from google.cloud import bigquery, storage
 from pydantic import BaseModel
 
 STATIC = Path(__file__).resolve().parent.parent / "static"
@@ -122,6 +124,64 @@ def run_sql(req: SqlRequest) -> dict:
         return payload
     except (GoogleAPICallError, GoogleAuthError) as e:
         raise HTTPException(502, str(e)) from e
+
+
+# ponytail: process-local DuckDB file synced from GCS every 60s when generation changes.
+_UI_DB_LOCAL = Path("/tmp/dashboard.duckdb")
+_UI_DB_TTL = 60.0
+_ui_db_lock = threading.Lock()
+_ui_db_state: dict[str, object] = {"checked": 0.0, "generation": None}
+
+
+def _ui_db_path() -> Path:
+    override = os.environ.get("DUCKDB_PATH", "").strip()
+    if override:
+        path = Path(override)
+        if not path.is_file():
+            raise HTTPException(503, f"duckdb not found at {path}")
+        return path
+    bucket_name = os.environ.get("UI_BUCKET", "").strip()
+    if not bucket_name:
+        raise HTTPException(503, "UI_BUCKET is not set")
+    now = time.monotonic()
+    with _ui_db_lock:
+        if _UI_DB_LOCAL.is_file() and now - float(_ui_db_state["checked"]) < _UI_DB_TTL:
+            return _UI_DB_LOCAL
+        try:
+            blob = storage.Client().bucket(bucket_name).blob("dashboard.duckdb")
+            blob.reload()
+        except NotFound as e:
+            raise HTTPException(503, "dashboard.duckdb not built yet") from e
+        except (GoogleAPICallError, GoogleAuthError) as e:
+            if _UI_DB_LOCAL.is_file():
+                _ui_db_state["checked"] = now
+                return _UI_DB_LOCAL
+            raise HTTPException(502, str(e)) from e
+        if blob.generation != _ui_db_state["generation"] or not _UI_DB_LOCAL.is_file():
+            tmp = _UI_DB_LOCAL.with_suffix(".tmp")
+            blob.download_to_filename(str(tmp))
+            os.replace(tmp, _UI_DB_LOCAL)
+            _ui_db_state["generation"] = blob.generation
+        _ui_db_state["checked"] = now
+    return _UI_DB_LOCAL
+
+
+@app.post("/api/ui/sql")
+def run_ui_sql(req: SqlRequest) -> dict:
+    """Read-only DuckDB query for fast UI panels (tickers, candlesticks, health)."""
+    query = req.sql.strip()
+    if not query:
+        raise HTTPException(400, "sql is empty")
+    path = _ui_db_path()
+    try:
+        with duckdb.connect(str(path), read_only=True) as con:
+            cur = con.execute(query)
+            columns = [desc[0] for desc in (cur.description or [])]
+            raw_rows = cur.fetchmany(2500)
+        rows = [dict(zip(columns, row)) for row in raw_rows]
+        return {"columns": columns, "rows": rows}
+    except duckdb.Error as e:
+        raise HTTPException(400, str(e)) from e
 
 
 # Mounted last so /api/* wins. HashRouter in the web app means no SPA fallback is needed.

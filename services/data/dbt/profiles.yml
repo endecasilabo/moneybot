@@ -8,3 +8,7 @@ moneybot:
       dataset: staging
       location: "{{ env_var('BQ_LOCATION', 'US') }}"
       threads: 3
+    duckdb:
+      type: duckdb
+      path: "{{ env_var('DUCKDB_PATH', '/tmp/dbt/dashboard.duckdb') }}"
+      threads: 4
