@@ -1,5 +1,4 @@
 from datetime import UTC, datetime
-from enum import Enum
 from typing import Any
 from uuid import uuid4
 
@@ -26,7 +25,10 @@ class Assets:
     def collect(self, client: Client, key: str, secret: str) -> int:
         """Read the asset from Alpaca and insert one row. Returns the row count, always 1."""
         # paper=False: this is the live account. The read is still GET-only.
-        asset = TradingClient(key, secret, paper=False).get_asset(self.symbol)
+        # raw_data=True skips alpaca-py enum validation, which rejects newly added exchanges like TXSE.
+        asset = TradingClient(key, secret, paper=False, raw_data=True).get_asset(
+            self.symbol
+        )
         row = tuple(self.value(column, asset) for column in self.columns)
         DB.insert(client, self.table, self.columns, [row])
         return 1
@@ -44,10 +46,10 @@ class Assets:
         """Fetch all US equities from Alpaca in one call, filter to symbols, and batch-insert."""
         columns = DB.parse_schema(schema)
         checked_at = datetime.now(UTC)
-        all_assets = TradingClient(key, secret, paper=False).get_all_assets(
-            GetAssetsRequest(asset_class=AssetClass.US_EQUITY)
-        )
-        by_symbol = {a.symbol: a for a in all_assets}
+        all_assets = TradingClient(
+            key, secret, paper=False, raw_data=True
+        ).get_all_assets(GetAssetsRequest(asset_class=AssetClass.US_EQUITY))
+        by_symbol = {a["symbol"]: a for a in all_assets}
         rows: list[tuple[Any, ...]] = []
         for symbol in symbols:
             asset = by_symbol.get(symbol)
@@ -59,7 +61,7 @@ class Assets:
         DB.insert(client, table, columns, rows)
         return len(rows)
 
-    def value(self, column: dict[str, Any], asset: Any) -> Any:
+    def value(self, column: dict[str, Any], asset: dict[str, Any]) -> Any:
         """Value of one column. The job fills id, symbol, and checked_at. Alpaca fills the rest by name."""
         name = str(column["name"])
         if name == "id":
@@ -68,6 +70,5 @@ class Assets:
             return self.symbol
         if name == "checked_at":
             return self.checked_at
-        raw = getattr(asset, name)
-        # Alpaca returns enums for class, exchange, and status. BigQuery wants the plain string.
-        return raw.value if isinstance(raw, Enum) else raw
+        # Alpaca's raw /v2/assets JSON uses "class" where our schema uses "asset_class".
+        return asset["class" if name == "asset_class" else name]
