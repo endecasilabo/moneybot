@@ -21,6 +21,85 @@ class Bars:
 
     timestamp_column: str = "ts"
     _FRAMES = {"1Hour": TimeFrame.Hour, "1Day": TimeFrame.Day}
+    _BATCH = 100
+
+    @classmethod
+    def collect_many(
+        cls,
+        symbols: list[str],
+        feed: str,
+        table: str,
+        timeframe: str,
+        schema: str,
+        delay_minutes: int,
+        client: Client,
+        key: str,
+        secret: str,
+        backfill: bool = False,
+    ) -> int:
+        """Fetch bars for many symbols using one BQ bounds query and batched Alpaca requests."""
+        if feed != "sip":
+            raise RuntimeError("feed must be sip")
+        if timeframe not in cls._FRAMES:
+            raise RuntimeError(f"timeframe must be one of {sorted(cls._FRAMES)}")
+        columns = DB.parse_schema(schema)
+        now = datetime.now(UTC)
+        default_end = now - timedelta(minutes=delay_minutes)
+        bounds = DB.bounds(
+            client,
+            table,
+            cls.timestamp_column,
+            {"feed": feed, "timeframe": timeframe},
+            "min" if backfill else "max",
+        )
+        ranges: list[tuple[str, datetime, datetime]] = []
+        for symbol in symbols:
+            bound = bounds.get(symbol)
+            if backfill:
+                start = datetime(now.year, 1, 1, tzinfo=UTC)
+                end = (
+                    min(default_end, DB.aware(bound) - timedelta(microseconds=1))
+                    if bound is not None
+                    else default_end
+                )
+            else:
+                start = (
+                    datetime(2016, 1, 1, tzinfo=UTC)
+                    if bound is None
+                    else DB.aware(bound) + timedelta(microseconds=1)
+                )
+                end = default_end
+            if start < end:
+                ranges.append((symbol, start, end))
+        if not ranges:
+            return 0
+        # Sort by start so symbols with similar cursors land in the same batch.
+        ranges.sort(key=lambda item: item[1])
+        data = StockHistoricalDataClient(key, secret)
+        total = 0
+        for i in range(0, len(ranges), cls._BATCH):
+            chunk = ranges[i : i + cls._BATCH]
+            request = StockBarsRequest(
+                symbol_or_symbols=[sym for sym, _, _ in chunk],
+                timeframe=cls._FRAMES[timeframe],
+                start=min(s for _, s, _ in chunk),
+                end=max(e for _, _, e in chunk),
+                limit=None,
+                adjustment=Adjustment.SPLIT,
+                feed=DataFeed.SIP,
+            )
+            barset = data.get_stock_bars(request)
+            rows: list[tuple[Any, ...]] = []
+            for sym, sym_start, sym_end in chunk:
+                helper = cls(sym, feed, table, timeframe, schema, delay_minutes)
+                helper.columns = columns
+                for bar in helper.iterator(barset):
+                    ts = DB.aware(bar.timestamp)
+                    if sym_start <= ts <= sym_end:
+                        rows.append(helper.row(bar))
+            DB.insert(client, table, columns, rows)
+            total += len(rows)
+        return total
 
     def __init__(
         self,

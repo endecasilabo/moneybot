@@ -350,9 +350,9 @@ class AssetJob:
         """Write one row per symbol and return 'assets=<rows>'. Alpaca keys come from the env."""
         key = DB.require_env(cfg.env["alpaca_key"])
         secret = DB.require_env(cfg.env["alpaca_secret"])
-        count = 0
-        for symbol in spec.symbols:
-            count += Assets(symbol, spec.bars, spec.schema).collect(client, key, secret)
+        count = Assets.collect_many(
+            spec.symbols, spec.bars, spec.schema, client, key, secret
+        )
         return f"assets={count}"
 
 
@@ -362,19 +362,19 @@ class BarsJob:
     @staticmethod
     def run(client: Client, run_id: str, cfg: Config, spec: Spec) -> str:
         """Collect each symbol and return 'bars=<total rows>'. Alpaca keys come from the env."""
+        del run_id
         key = DB.require_env(cfg.env["alpaca_key"])
         secret = DB.require_env(cfg.env["alpaca_secret"])
-        count = 0
-        for symbol in spec.symbols:
-            bars = Bars(
-                symbol,
-                spec.feed,
-                spec.bars,
-                spec.timeframe,
-                spec.schema,
-                spec.delay_minutes,
-            )
-            # A backfill job fills the start of the year. Any other bar job continues after the last bar.
-            fetch = bars.backfill if spec.kind == "backfill" else bars.collect
-            count += fetch(client, run_id, key, secret)
+        count = Bars.collect_many(
+            spec.symbols,
+            spec.feed,
+            spec.bars,
+            spec.timeframe,
+            spec.schema,
+            spec.delay_minutes,
+            client,
+            key,
+            secret,
+            backfill=spec.kind == "backfill",
+        )
         return f"bars={count}"

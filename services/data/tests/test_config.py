@@ -20,7 +20,7 @@ class TestConfig(unittest.TestCase):
             kinds, {"asset": "asset", "hourly_bar": "bars", "daily_bar": "bars"}
         )
         symbols = calls[0].spec.symbols
-        self.assertEqual(len(symbols), 76)
+        self.assertEqual(len(symbols), 5884)
         self.assertEqual(len(set(symbols)), len(symbols))
         self.assertEqual(symbols[:3], ["VOO", "IVV", "SPY"])
 
@@ -38,7 +38,7 @@ class TestConfig(unittest.TestCase):
                 "daily_backfill": ("backfill", "1Day"),
             },
         )
-        self.assertEqual(len(calls[0].spec.symbols), 76)
+        self.assertEqual(len(calls[0].spec.symbols), 5884)
 
     def test_hourly_run_builds_dbt_only_after_the_bars(self) -> None:
         path = ROOT / "services/data/config.yml"

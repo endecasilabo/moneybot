@@ -214,22 +214,35 @@ class TestSymbols(unittest.TestCase):
 class TestBarsJob(unittest.TestCase):
     def test_sums_rows_over_every_symbol(self) -> None:
         spec = load().calls("hourly")[0].spec
-        with patch.dict(os.environ, ENV), patch("src.jobs.Bars") as bars:
-            bars.return_value.collect.side_effect = [2, 3, 4]
+        with (
+            patch.dict(os.environ, ENV),
+            patch("src.jobs.Bars.collect_many", return_value=9) as collect,
+        ):
             detail = BarsJob.run(object(), "run", load(), spec)
         self.assertEqual(detail, "bars=9")
-        first = bars.call_args_list[0].args
-        self.assertEqual(first, ("SPY", "sip", "ext_bar", "1Hour", spec.schema, 15))
-        bars.return_value.collect.assert_called_with(ANY, "run", "key", "secret")
+        collect.assert_called_once_with(
+            ["SPY", "QQQ", "AAPL"],
+            "sip",
+            "ext_bar",
+            "1Hour",
+            spec.schema,
+            15,
+            ANY,
+            "key",
+            "secret",
+            backfill=False,
+        )
 
     def test_backfill_kind_calls_backfill_not_collect(self) -> None:
         spec = load().calls("hourly")[0].spec
         spec.kind = "backfill"
-        with patch.dict(os.environ, ENV), patch("src.jobs.Bars") as bars:
-            bars.return_value.backfill.side_effect = [1, 2, 3]
+        with (
+            patch.dict(os.environ, ENV),
+            patch("src.jobs.Bars.collect_many", return_value=6) as collect,
+        ):
             detail = BarsJob.run(object(), "run", load(), spec)
         self.assertEqual(detail, "bars=6")
-        bars.return_value.collect.assert_not_called()
+        self.assertIs(collect.call_args.kwargs["backfill"], True)
 
 
 class TestJobRun(unittest.TestCase):

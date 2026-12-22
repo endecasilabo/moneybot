@@ -234,6 +234,36 @@ class DB:
         return rows[0][0]
 
     @staticmethod
+    def bounds(
+        client: bigquery.Client,
+        table: str,
+        column: str,
+        where: dict[str, Any] | None,
+        func: str,
+    ) -> dict[str, datetime]:
+        """Min or max of one column per symbol, in one query."""
+        if func not in ("min", "max"):
+            raise RuntimeError(f"bad aggregate {func}")
+        filters = where or {}
+        statement = f"SELECT symbol, {func}({DB.ident(column)}) FROM {DB.ident(table)}"
+        params: list[bigquery.ScalarQueryParameter] = []
+        if filters:
+            parts: list[str] = []
+            for name, value in filters.items():
+                if not isinstance(value, str):
+                    raise RuntimeError(f"filter {name} must be a string")
+                key = DB.ident(name)
+                parts.append(f"{key} = @{key}")
+                params.append(bigquery.ScalarQueryParameter(key, "STRING", value))
+            statement += " WHERE " + " AND ".join(parts)
+        statement += " GROUP BY symbol"
+        return {
+            str(row[0]): row[1]
+            for row in DB.query(client, statement, params)
+            if row[0] is not None and row[1] is not None
+        }
+
+    @staticmethod
     def _table(client: bigquery.Client, table: str) -> str:
         """Full table id (project.dataset.table) for insert_rows, from the client's default dataset."""
         default = getattr(client, "default_query_job_config", None)
