@@ -1,6 +1,8 @@
 select
     job,
-    cast(max(finished_at) as string) as finished_at
+    format_timestamp('%Y-%m-%dT%H:%M:%SZ', max(finished_at)) as finished_at
 from ext_run
-where job in ('hourly_bar', 'daily_bar')
+where
+    job in ('hourly_bar', 'daily_bar')
+    and status = 'ok'
 group by job

@@ -25,8 +25,60 @@ LIMIT 50`;
 
 const LAST_RUNS_SQL = `SELECT job, MAX(finished_at) AS finished_at
 FROM ext_run
-WHERE job IN ('hourly_bar', 'daily_bar')
+WHERE job IN ('hourly_bar', 'daily_bar') AND status = 'ok'
 GROUP BY job`;
+
+const ET_FMT = new Intl.DateTimeFormat('en-US', {
+  timeZone: 'America/New_York',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+  hour: '2-digit',
+  minute: '2-digit',
+  weekday: 'short',
+  hour12: false,
+});
+
+function etParts(d: Date) {
+  const m: Record<string, string> = {};
+  for (const p of ET_FMT.formatToParts(d)) m[p.type] = p.value;
+  return {
+    y: Number(m.year),
+    mo: Number(m.month),
+    day: Number(m.day),
+    hour: Number(m.hour) % 24,
+    min: Number(m.minute),
+    wd: m.weekday,
+  };
+}
+
+function etToUtc(y: number, mo: number, day: number, hour: number, min: number): Date {
+  const guess = Date.UTC(y, mo - 1, day, hour + 5, min);
+  const p = etParts(new Date(guess));
+  return new Date(guess + ((hour - p.hour) * 60 + (min - p.min)) * 60000);
+}
+
+// Schedule lag in hours against Cloud Scheduler crons (America/New_York):
+// hourly: 35 10-16 * * 1-5, daily: 35 0 * * *.
+function scheduleLagHours(kind: 'hourly' | 'daily', lastFinished: Date, now = new Date()): number {
+  const p = etParts(now);
+  let expected: Date;
+  if (kind === 'daily') {
+    const day = p.hour > 0 || p.min >= 35 ? p.day : p.day - 1;
+    expected = etToUtc(p.y, p.mo, day, 0, 35);
+  } else {
+    const isWeekday = p.wd !== 'Sat' && p.wd !== 'Sun';
+    if (isWeekday && (p.hour > 10 || (p.hour === 10 && p.min >= 35))) {
+      const slotHour = Math.min(16, p.min >= 35 ? p.hour : p.hour - 1);
+      expected = etToUtc(p.y, p.mo, p.day, slotHour, 35);
+    } else {
+      const back = p.wd === 'Mon' ? 3 : p.wd === 'Sun' ? 2 : 1;
+      expected = etToUtc(p.y, p.mo, p.day - back, 16, 35);
+    }
+  }
+  if (lastFinished.getTime() >= expected.getTime()) return 0;
+  return Math.max(0, (now.getTime() - expected.getTime()) / 3600000);
+}
 
 const HOURLY_COST_7D_SQL = `WITH hours AS (
   SELECT hr
@@ -1776,14 +1828,14 @@ ORDER BY time ASC`;
                 <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
                   {(
                     [
-                      ['Hourly lag', lastRuns.hourly],
-                      ['Daily lag', lastRuns.daily],
+                      ['Hourly lag', 'hourly', lastRuns.hourly],
+                      ['Daily lag', 'daily', lastRuns.daily],
                     ] as const
-                  ).map(([label, ts]) => {
+                  ).map(([label, kind, ts]) => {
                     if (!ts) return null;
                     const d = new Date(ts);
                     if (Number.isNaN(d.getTime())) return null;
-                    const lagH = Math.max(0, (Date.now() - d.getTime()) / 3600000);
+                    const lagH = scheduleLagHours(kind, d);
                     return (
                       <div
                         key={label}
