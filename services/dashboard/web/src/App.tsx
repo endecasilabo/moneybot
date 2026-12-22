@@ -90,8 +90,8 @@ counts AS (
 errs AS (
   SELECT TIMESTAMP_TRUNC(started_at, HOUR) AS hr, COUNT(*) AS errors
   FROM ext_run
-  WHERE job = 'hourly_bar'
-    AND status != 'ok'
+  WHERE job IN ('asset', 'hourly_bar', 'hourly_backfill', 'dbt_build')
+    AND status = 'error'
     AND started_at >= TIMESTAMP_TRUNC(TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 7 DAY), HOUR)
   GROUP BY 1
 )
@@ -118,8 +118,8 @@ counts AS (
 errs AS (
   SELECT DATE(started_at) AS d, COUNT(*) AS errors
   FROM ext_run
-  WHERE job = 'daily_bar'
-    AND status != 'ok'
+  WHERE job IN ('daily_bar', 'daily_backfill', 'dbt_build')
+    AND status = 'error'
     AND started_at >= TIMESTAMP(DATE_SUB(CURRENT_DATE(), INTERVAL 7 DAY))
   GROUP BY 1
 )
@@ -129,50 +129,6 @@ SELECT
   COALESCE(errs.errors, 0) AS errors
 FROM days
 LEFT JOIN counts USING (d)
-LEFT JOIN errs USING (d)
-ORDER BY days.d ASC`;
-
-const HOURLY_ERRORS_7D_SQL = `WITH hours AS (
-  SELECT hr
-  FROM UNNEST(GENERATE_TIMESTAMP_ARRAY(
-    TIMESTAMP_TRUNC(TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 7 DAY), HOUR),
-    TIMESTAMP_TRUNC(CURRENT_TIMESTAMP(), HOUR),
-    INTERVAL 1 HOUR
-  )) AS hr
-),
-errs AS (
-  SELECT TIMESTAMP_TRUNC(started_at, HOUR) AS hr, COUNT(*) AS bars
-  FROM ext_run
-  WHERE job = 'hourly_bar'
-    AND status != 'ok'
-    AND started_at >= TIMESTAMP_TRUNC(TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 7 DAY), HOUR)
-  GROUP BY 1
-)
-SELECT
-  FORMAT_TIMESTAMP('%m-%d %H:00', hours.hr) AS label,
-  COALESCE(errs.bars, 0) AS bars,
-  0 AS errors
-FROM hours
-LEFT JOIN errs USING (hr)
-ORDER BY hours.hr ASC`;
-
-const DAILY_ERRORS_7D_SQL = `WITH days AS (
-  SELECT d
-  FROM UNNEST(GENERATE_DATE_ARRAY(DATE_SUB(CURRENT_DATE(), INTERVAL 7 DAY), CURRENT_DATE())) AS d
-),
-errs AS (
-  SELECT DATE(started_at) AS d, COUNT(*) AS bars
-  FROM ext_run
-  WHERE job = 'daily_bar'
-    AND status != 'ok'
-    AND started_at >= TIMESTAMP(DATE_SUB(CURRENT_DATE(), INTERVAL 7 DAY))
-  GROUP BY 1
-)
-SELECT
-  FORMAT_DATE('%m-%d', days.d) AS label,
-  COALESCE(errs.bars, 0) AS bars,
-  0 AS errors
-FROM days
 LEFT JOIN errs USING (d)
 ORDER BY days.d ASC`;
 
@@ -1057,10 +1013,6 @@ export default function App() {
   const [error, setError] = useState('');
   const [hourlyRows, setHourlyRows] = useState<SeriesPoint[] | null>(null);
   const [dailyRows, setDailyRows] = useState<SeriesPoint[] | null>(null);
-  const [hourlyErrRows, setHourlyErrRows] = useState<SeriesPoint[] | null>(
-    null,
-  );
-  const [dailyErrRows, setDailyErrRows] = useState<SeriesPoint[] | null>(null);
   const [lastRuns, setLastRuns] = useState<{ hourly: string | null; daily: string | null }>({
     hourly: null,
     daily: null,
@@ -1184,14 +1136,10 @@ export default function App() {
     Promise.all([
       runSeries(HOURLY_7D_SQL),
       runSeries(DAILY_7D_SQL),
-      runSeries(HOURLY_ERRORS_7D_SQL),
-      runSeries(DAILY_ERRORS_7D_SQL),
     ])
-      .then(([h, d, he, de]) => {
+      .then(([h, d]) => {
         setHourlyRows(h);
         setDailyRows(d);
-        setHourlyErrRows(he);
-        setDailyErrRows(de);
       })
       .catch((e) => setDashError(String(e instanceof Error ? e.message : e)));
   }, [signedIn, tab]);
@@ -1744,24 +1692,6 @@ QUALIFY ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY checked_at DESC) = 1`;
                   title="Daily runs - 7 days"
                   rows={dailyRows}
                   error={dashError}
-                />
-                <StepAreaChart
-                  title="Hourly run errors - 7 days"
-                  rows={hourlyErrRows}
-                  error={dashError}
-                  unit="errors"
-                  fill="#fee2e2"
-                  stroke="#dc2626"
-                  compact
-                />
-                <StepAreaChart
-                  title="Daily run errors - 7 days"
-                  rows={dailyErrRows}
-                  error={dashError}
-                  unit="errors"
-                  fill="#fee2e2"
-                  stroke="#dc2626"
-                  compact
                 />
                 {(() => {
                   const hMax = hourlyCostRows
