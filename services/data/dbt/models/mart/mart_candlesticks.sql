@@ -1,4 +1,13 @@
-{{ config(materialized='table') }}
+{{ config(
+    materialized='table', 
+    tags=[
+        'source.alpaca',
+        'freq.hourly',
+        'freq.daily',
+        'level.mart',
+        'engine.duckdb',
+    ],
+) }}
 
 -- Candlesticks served to the UI chart (1H last 90d; 1D/1W/1M full history).
 select

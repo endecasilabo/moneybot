@@ -94,12 +94,15 @@ class TestApp(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             db = Path(tmp) / "dashboard.duckdb"
             with duckdb.connect(str(db)) as con:
+                con.execute("CREATE SCHEMA mart")
                 con.execute(
-                    "CREATE TABLE ui_tickers AS SELECT 'SPY' AS symbol, 'ETF' AS asset_type"
+                    "CREATE TABLE mart.mart_tickers AS SELECT 'SPY' AS symbol, 'ETF' AS asset_type"
                 )
             with mock.patch.dict(os.environ, {"DUCKDB_PATH": str(db)}):
                 out = dash.run_ui_sql(
-                    dash.SqlRequest(sql="SELECT symbol, asset_type FROM ui_tickers")
+                    dash.SqlRequest(
+                        sql="SELECT symbol, asset_type FROM mart.mart_tickers"
+                    )
                 )
         self.assertEqual(
             out,

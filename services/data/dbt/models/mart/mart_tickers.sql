@@ -1,4 +1,11 @@
-{{ config(materialized='table') }}
+{{ config(
+    materialized='table', 
+    tags=[
+        'source.alpaca',
+        'level.mart',
+        'engine.duckdb',
+    ],
+) }}
 
 -- Distinct assets for the UI ticker & asset_type selectors.
 select

@@ -16,11 +16,11 @@ WORK = Path("/tmp/dbt/ui_project")
 STAGE = Path("/tmp/dbt/stage")
 OUT = Path("/tmp/dbt/dashboard.duckdb")
 BLOB_NAME = "dashboard.duckdb"
-SQL_DIR = Path(__file__).resolve().parents[1] / "sql"
+SQL_DIR = Path(__file__).resolve().parents[1] / "duck"
 
 
 class UiDbJob:
-    """Stages every .sql file in sql/ from BigQuery to Parquet, builds DuckDB via dbt, and uploads to GCS."""
+    """Stages every .sql file in duck/ from BigQuery to Parquet, builds DuckDB via dbt, and uploads to GCS."""
 
     @staticmethod
     def run(client: Client, project: Path) -> str:

@@ -1111,7 +1111,7 @@ export default function App() {
         })),
       );
 
-    queryUi('SELECT job, finished_at FROM ui_last_runs', LAST_RUNS_SQL)
+    queryUi('SELECT job, finished_at FROM mart.mart_last_runs', LAST_RUNS_SQL)
       .then((d) => {
         const hourly = d?.rows.find((r) => r.job === 'hourly_bar')?.finished_at;
         const daily = d?.rows.find((r) => r.job === 'daily_bar')?.finished_at;
@@ -1123,8 +1123,8 @@ export default function App() {
       .catch(() => setLastRuns({ hourly: null, daily: null }));
 
     Promise.all([
-      runSeries('SELECT label, bars, errors FROM ui_costs_hourly', HOURLY_COST_7D_SQL),
-      runSeries('SELECT label, bars, errors FROM ui_costs_daily', DAILY_COST_7D_SQL),
+      runSeries('SELECT label, bars, errors FROM mart.mart_costs_hourly', HOURLY_COST_7D_SQL),
+      runSeries('SELECT label, bars, errors FROM mart.mart_costs_daily', DAILY_COST_7D_SQL),
     ])
       .then(([hc, dc]) => {
         setHourlyCostRows(hc);
@@ -1138,8 +1138,8 @@ export default function App() {
       });
 
     Promise.all([
-      runSeries('SELECT label, bars, errors FROM ui_runs_hourly', HOURLY_7D_SQL),
-      runSeries('SELECT label, bars, errors FROM ui_runs_daily', DAILY_7D_SQL),
+      runSeries('SELECT label, bars, errors FROM mart.mart_runs_hourly', HOURLY_7D_SQL),
+      runSeries('SELECT label, bars, errors FROM mart.mart_runs_daily', DAILY_7D_SQL),
     ])
       .then(([h, d]) => {
         setHourlyRows(h);
@@ -1171,7 +1171,7 @@ export default function App() {
   useEffect(() => {
     if (!signedIn || tab !== 'bars' || tickerMeta.length > 0) return;
     const duckTickers =
-      'SELECT symbol, name, exchange, asset_type FROM ui_tickers ORDER BY symbol';
+      'SELECT symbol, name, exchange, asset_type FROM mart.mart_tickers ORDER BY symbol';
     const bqTickers = `SELECT symbol, name, exchange,
   IF(
     REGEXP_CONTAINS(UPPER(name), r'ETF|\\bETC\\b|\\bETN\\b|TRUST'),
@@ -1223,7 +1223,7 @@ ORDER BY symbol`;
     let cancelled = false;
     setBarRows(null);
     const duckBars = `SELECT time, open, high, low, close, volume
-FROM ui_candlesticks
+FROM mart.mart_candlesticks
 WHERE timeframe = '${barsInterval}' AND symbol = '${ticker}'
 ORDER BY time ASC`;
     queryUi(duckBars, barsSql(ticker, barsInterval))
