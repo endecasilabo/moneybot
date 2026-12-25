@@ -2,7 +2,7 @@
 
 > Live Alpaca bot for **SPY**. It follows the market-on-close pattern Iván Scherman described publicly. Nothing here runs on your laptop. GitHub Actions builds, migrates, and deploys it.
 
-**Today it does not trade.** The only service is `data` (`snapshot` and `bars`). The rules below were in `research/src/strategy.py` and only the local backtest used them. That code was removed in `d15b751` and is still in git history. A `trade` service has to come back before any order is sent.
+**Today it does not trade.** The only service is `data` (`snapshot` and `bars`). The rules below used to feed only a local backtest. The backtest was removed in `d15b751` and is still in git history. The rules are back for a read-only [signal replay](#signal-replay). A `trade` service has to come back before any order is sent.
 
 The 491% from 2023 is the futures World Cup. Those models are not published. This repo is the close replica from the [Business Insider interview](https://www.businessinsider.com/stock-trading-strategy-quant-fund-manager-competition-champion-sp500-return-2024-9): Scherman says his fund does not trade it, and the near copy is the SPY ETF. Execution is option 1 from that note, a market-on-close order.
 
@@ -35,6 +35,10 @@ Also:
 - The last trade must be under 5 minutes old, and the feed must be SIP. A stale trade or an IEX close aborts the run and sends nothing.
 
 `mode` other than `live`, or `APCA_API_BASE_URL` containing `paper`, aborts the process.
+
+### Signal replay
+
+`services/data/src/strategy.py` holds `decide()` again, and the `ui_build` job replays it over the stored daily bars for all tickers into `mart.mart_signals`. The dashboard draws those as simulated buy and sell arrows on the daily chart. The replay skips today's bar and assumes a fill at the official close. It sends no orders.
 
 ## Services
 
@@ -146,11 +150,30 @@ terraform -chdir=infraestructure state rm \
 gcloud sql instances delete moneybot --project "$PROJECT_ID" --quiet
 ```
 
-Create a service account named `moneybot-sa` and download the JSON. Before the first Deploy, grant that account **Storage Admin** and **Project IAM Admin**. Those two let it create the state bucket and then keep its other roles in Terraform. It does not need Owner. In the repo, open **Settings → Secrets and variables → Actions** and add:
+Create a service account named `moneybot-sa`. Do not create a key for it. Before the first Deploy, grant that account **Storage Admin** and **Project IAM Admin**. Those two let it create the state bucket and then keep its other roles in Terraform. It does not need Owner.
+
+GitHub Actions signs in with Workload Identity Federation, so there is no key to store. Each run swaps its GitHub token for a short-lived Google one. Only this repo, matched by its numeric id, can act as `moneybot-sa`. Create this once, by hand:
+
+```bash
+PROJECT_NUMBER=$(gcloud projects describe "$PROJECT_ID" --format='value(projectNumber)')
+REPO_ID=$(gh api repos/endecasilabo/moneybot --jq .id)
+gcloud services enable sts.googleapis.com iamcredentials.googleapis.com --project "$PROJECT_ID"
+gcloud iam workload-identity-pools create github --project "$PROJECT_ID" --location global
+gcloud iam workload-identity-pools providers create-oidc moneybot --project "$PROJECT_ID" --location global \
+  --workload-identity-pool github --issuer-uri https://token.actions.githubusercontent.com \
+  --attribute-mapping "google.subject=assertion.sub,attribute.repository_id=assertion.repository_id" \
+  --attribute-condition "assertion.repository_id == '$REPO_ID'"
+gcloud iam service-accounts add-iam-policy-binding "moneybot-sa@$PROJECT_ID.iam.gserviceaccount.com" --project "$PROJECT_ID" \
+  --role roles/iam.workloadIdentityUser \
+  --member "principalSet://iam.googleapis.com/projects/$PROJECT_NUMBER/locations/global/workloadIdentityPools/github/attribute.repository_id/$REPO_ID"
+```
+
+The workflows name the provider by project number. For another project, change `workload_identity_provider` in them.
+
+In the repo, open **Settings → Secrets and variables → Actions** and add:
 
 | Name | Kind | Value |
 | --- | --- | --- |
-| `GCP_SA_KEY` | secret | The whole JSON key |
 | `GCP_PROJECT_ID` | secret | The project id |
 | `ALPACA_KEY` | secret | Alpaca key |
 | `ALPACA_SECRET` | secret | Alpaca secret |
@@ -230,7 +253,7 @@ Scheduler and the jobs run in `America/New_York`. The job uses its own service a
 
 | Account | Used by | Can do |
 | --- | --- | --- |
-| `moneybot-sa` | GitHub Actions | Apply this config and submit Cloud Build. Roles are `google_project_iam_member.deployer` in [`main.tf`](infraestructure/main.tf) |
+| `moneybot-sa` | GitHub Actions, keyless | Apply this config and submit Cloud Build. Roles are `google_project_iam_member.deployer` in [`main.tf`](infraestructure/main.tf) |
 | `moneybot-job` | The Cloud Run jobs | Edit the BigQuery dataset, run query jobs, read the two Alpaca secrets, pull the image |
 | `moneybot-scheduler` | Cloud Scheduler | Call `jobs.run` |
 | `moneybot-dashboard` | The dashboard Cloud Run service | Pull the image |

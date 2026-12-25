@@ -1,5 +1,5 @@
 .PHONY: help init git test commit service-dashboard
-
+include .env
 ifeq ($(OS),Windows_NT)
 DETECTED_OS := windows
 PRE_COMMIT_INSTALL := py -m pip install pre-commit

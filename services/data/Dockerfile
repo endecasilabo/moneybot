@@ -17,7 +17,7 @@ FROM ${BEDROCK_IMAGE} AS app
 COPY . .
 
 # dbt packages (dbt_utils) are fetched at build, so the job never needs the network to start.
-RUN GCP_PROJECT=build dbt deps --project-dir dbt --profiles-dir dbt
+RUN GCP_PROJECT_ID=build dbt deps --project-dir dbt --profiles-dir dbt
 
 # CI passes the commit sha. Local builds say "unknown". Last, so a new sha does not rebuild the COPY layer.
 ARG GIT_SHA=unknown

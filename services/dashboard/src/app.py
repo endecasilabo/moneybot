@@ -3,7 +3,7 @@
 IAP sits in front of Cloud Run, so every request here is already a signed-in, allowlisted user.
 The email header is for display only.
 
-BigQuery config comes from env, the same names the data jobs use: GCP_PROJECT, BQ_DATASET, BQ_LOCATION.
+BigQuery config comes from env, the same names the data jobs use: GCP_PROJECT_ID, BQ_LOCATION.
 On Cloud Run the client uses the moneybot-dashboard service account. Locally it uses
 `gcloud auth application-default login`.
 """
@@ -50,11 +50,11 @@ def _env(name: str) -> str:
 
 @lru_cache
 def _bq() -> bigquery.Client:
-    """One client for the process. Queries default to the BQ_DATASET dataset."""
-    project, dataset = _env("GCP_PROJECT"), _env("BQ_DATASET")
+    """One client for the process. Queries default to the external dataset."""
+    project = _env("GCP_PROJECT_ID")
     client = bigquery.Client(project=project, location=_env("BQ_LOCATION"))
     client.default_query_job_config = bigquery.QueryJobConfig(
-        default_dataset=bigquery.DatasetReference(project, dataset),
+        default_dataset=bigquery.DatasetReference(project, "external"),
     )
     return client
 
@@ -107,8 +107,8 @@ def schema() -> dict[str, list[str]]:
 
 class SqlRequest(BaseModel):
     sql: str
-    # The SQL console keeps the default. UI panels need every ticker and candle.
-    max_rows: int = Field(default=2500, ge=1, le=20000)
+    # The SQL console keeps the default (5000 holds ~20y of daily bars). UI panels can request up to 20000.
+    max_rows: int = Field(default=5000, ge=1, le=20000)
 
 
 # ponytail: process-local TTL cache (max 200 queries, 5m TTL); upgrade to Redis if multi-replica matters.
@@ -211,7 +211,10 @@ def run_ui_sql(req: SqlRequest) -> dict:
         raise HTTPException(400, "sql is empty")
     path = _ui_db_path()
     try:
-        with duckdb.connect(str(path), read_only=True) as con:
+        # read_only alone still lets SQL read server files (read_text, read_csv, ATTACH).
+        with duckdb.connect(
+            str(path), read_only=True, config={"enable_external_access": "false"}
+        ) as con:
             cur = con.execute(query)
             columns = [desc[0] for desc in (cur.description or [])]
             raw_rows = cur.fetchmany(req.max_rows)

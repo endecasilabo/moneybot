@@ -292,12 +292,8 @@ resource "google_cloud_run_v2_job" "bot" {
           value = "/app/config.yml"
         }
         env {
-          name  = "GCP_PROJECT"
+          name  = "GCP_PROJECT_ID"
           value = var.project_id
-        }
-        env {
-          name  = "BQ_DATASET"
-          value = google_bigquery_dataset.layer["external"].dataset_id
         }
         env {
           name  = "BQ_LOCATION"
@@ -519,12 +515,8 @@ resource "google_cloud_run_v2_service" "dashboard" {
       }
       # Read by src/app.py. The data jobs use the same names.
       env {
-        name  = "GCP_PROJECT"
+        name  = "GCP_PROJECT_ID"
         value = var.project_id
-      }
-      env {
-        name  = "BQ_DATASET"
-        value = google_bigquery_dataset.layer["external"].dataset_id
       }
       env {
         name  = "BQ_LOCATION"

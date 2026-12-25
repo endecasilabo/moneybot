@@ -21,6 +21,7 @@ jobs:
     needs: test
     permissions:
       contents: read
+      id-token: write
     uses: ./.github/workflows/infra.yml
     with:
       action: infra
@@ -32,6 +33,7 @@ jobs:
     needs: infra
     permissions:
       contents: read
+      id-token: write
     uses: ./.github/workflows/infra.yml
     with:
       action: secrets
@@ -42,6 +44,7 @@ jobs:
     needs: [infra, secrets]
     permissions:
       contents: read
+      id-token: write
     uses: ./.github/workflows/build.yml
     secrets: inherit
 
@@ -52,6 +55,7 @@ jobs:
     needs: build
     permissions:
       contents: read
+      id-token: write
     uses: ./.github/workflows/infra.yml
     with:
       action: jobs

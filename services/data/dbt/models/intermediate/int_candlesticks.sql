@@ -9,7 +9,13 @@
             'granularity': 'day',
         },
         cluster_by=['timeframe', 'symbol'],
-        tags=['freq.hourly', 'freq.daily', 'level.intermediate'],
+        tags=[
+            'source.alpaca',
+            'freq.hourly',
+            'freq.daily',
+            'level.intermediate',
+            'engine.bigquery',
+        ],
     )
 }}
 

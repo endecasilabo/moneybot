@@ -33,16 +33,15 @@ class DB:
 
     @staticmethod
     def connect(env: dict[str, str]) -> bigquery.Client:
-        """Open a client whose queries default to the configured dataset.
+        """Open a client whose queries default to the external dataset.
 
-        env maps the roles project, dataset, and location to env var NAMES.
+        env maps the roles project and location to env var NAMES.
         """
         project = DB.require_env(env["project"])
-        dataset = DB.require_env(env["dataset"])
         location = DB.require_env(env["location"])
         client = bigquery.Client(project=project, location=location)
         client.default_query_job_config = bigquery.QueryJobConfig(
-            default_dataset=bigquery.DatasetReference(project, dataset),
+            default_dataset=bigquery.DatasetReference(project, "external"),
         )
         return client
 

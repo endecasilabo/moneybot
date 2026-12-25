@@ -10,7 +10,12 @@
             'granularity': 'day'
         },
         cluster_by=['job', 'status'],
-        tags=['freq.hourly', 'level.staging']
+        tags=[
+            'source.gcp',
+            'freq.hourly',
+            'level.staging',
+            'engine.bigquery',
+        ],
     )
 }}
 

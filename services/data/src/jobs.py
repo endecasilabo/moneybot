@@ -82,7 +82,7 @@ class Config:
     """
 
     LIVE_TRADING_URL = "https://api.alpaca.markets"
-    _ENV_ROLES = ("project", "dataset", "location", "alpaca_key", "alpaca_secret")
+    _ENV_ROLES = ("project", "location", "alpaca_key", "alpaca_secret")
     _FIXED = {"feed": "sip", "mode": "live"}
 
     def __init__(

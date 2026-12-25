@@ -2,12 +2,11 @@
 # One process is one run: python entrypoint.py <run>
 # That run executes every job listed under it.
 
-# A value that starts with env. is an env var NAME. env.GCP_PROJECT means os.environ["GCP_PROJECT"].
+# A value that starts with env. is an env var NAME. env.GCP_PROJECT_ID means os.environ["GCP_PROJECT_ID"].
 # The name after env. must exist in environment.yml under prod.
 # feed and mode are fixed values. They are not env vars. The job refuses anything else.
 env:
-  project: env.GCP_PROJECT          # GCP project id for BigQuery
-  dataset: env.BQ_DATASET           # BigQuery dataset that holds every table below
+  project: env.GCP_PROJECT_ID          # GCP project id for BigQuery
   location: env.BQ_LOCATION         # BigQuery location, e.g. US
   alpaca_key: env.ALPACA_KEY        # Alpaca API key
   alpaca_secret: env.ALPACA_SECRET  # Alpaca API secret
