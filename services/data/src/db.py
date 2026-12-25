@@ -1,4 +1,5 @@
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -9,13 +10,9 @@ from google.cloud import bigquery
 import yaml
 
 
-# ponytail: streaming insertAll, 500 rows per request, 10MB cap.
-# Rows sit in the streaming buffer for up to 90 minutes, so this table is append-only.
-# Switch to a load job before adding UPDATE or DELETE.
 class DB:
     """BigQuery helpers. Table and column names pass through ident() before they reach SQL."""
 
-    _CHUNK = 500
     _IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
     _BQ = {
         "uuid": "STRING",
@@ -36,16 +33,15 @@ class DB:
 
     @staticmethod
     def connect(env: dict[str, str]) -> bigquery.Client:
-        """Open a client whose queries default to the configured dataset.
+        """Open a client whose queries default to the external dataset.
 
-        env maps the roles project, dataset, and location to env var NAMES.
+        env maps the roles project and location to env var NAMES.
         """
         project = DB.require_env(env["project"])
-        dataset = DB.require_env(env["dataset"])
         location = DB.require_env(env["location"])
         client = bigquery.Client(project=project, location=location)
         client.default_query_job_config = bigquery.QueryJobConfig(
-            default_dataset=bigquery.DatasetReference(project, dataset),
+            default_dataset=bigquery.DatasetReference(project, "external"),
         )
         return client
 
@@ -146,9 +142,11 @@ class DB:
         columns: list[dict[str, Any]],
         rows: list[tuple[Any, ...]],
     ) -> None:
-        """Append rows with a streaming insert, 500 per request.
+        """Append rows: load them into a scratch table, then INSERT SELECT into the target.
 
-        Each row is a tuple in column order. uuid values go out as strings.
+        Streaming refuses partitions older than 3650 days. Loading straight into the target would
+        burn its daily partition-modification quota on a backfill, and DML does not count there.
+        Each row is a tuple in column order. The INSERT is atomic: all rows land or none.
         Stops with an error on an unknown type, a wrong row width, or any row BigQuery rejects.
         """
         if not rows:
@@ -171,15 +169,32 @@ class DB:
                 value = row[index]
                 if value is not None and str(column["data_type"]) == "uuid":
                     value = str(value)
+                elif isinstance(value, Decimal):
+                    # NUMERIC holds 9 decimal places.
+                    value = format(round(value, 9), "f")
+                elif isinstance(value, datetime):
+                    value = value.isoformat()
                 item[str(column["name"])] = value
             encoded.append(item)
         target = DB._table(client, table)
-        for start in range(0, len(encoded), DB._CHUNK):
-            errors = client.insert_rows(
-                target, encoded[start : start + DB._CHUNK], selected_fields=fields
+        scratch = bigquery.Table(f"{target}_load_{uuid4().hex}", schema=fields)
+        # Cleans up after a killed job, which never reaches the finally below.
+        scratch.expires = datetime.now(UTC) + timedelta(days=1)
+        client.create_table(scratch)
+        try:
+            client.load_table_from_json(
+                encoded,
+                scratch.reference,
+                job_config=bigquery.LoadJobConfig(schema=fields),
+            ).result()
+            names = ", ".join(f"`{field.name}`" for field in fields)
+            DB.query(
+                client,
+                f"INSERT INTO `{target}` ({names}) "
+                f"SELECT {names} FROM `{target.rsplit('.', 1)[0]}.{scratch.table_id}`",
             )
-            if errors:
-                raise RuntimeError(errors[0])
+        finally:
+            client.delete_table(scratch.reference, not_found_ok=True)
 
     @staticmethod
     def latest(
@@ -265,7 +280,7 @@ class DB:
 
     @staticmethod
     def _table(client: bigquery.Client, table: str) -> str:
-        """Full table id (project.dataset.table) for insert_rows, from the client's default dataset."""
+        """Full table id (project.dataset.table) from the client's default dataset."""
         default = getattr(client, "default_query_job_config", None)
         dataset = None if default is None else default.default_dataset
         if dataset is None:

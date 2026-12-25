@@ -12,13 +12,14 @@ locals {
     data-hourly = {
       args = ["hourly"]
       cron = var.bars_cron
-      # The first run backfills hourly bars since 2016 in one execution.
-      timeout = "1800s"
+      # Under an hour, so two hourly runs never overlap and write the same bars twice.
+      timeout = "3300s"
     }
     data-daily = {
-      args    = ["daily"]
-      cron    = var.daily_cron
-      timeout = "1800s"
+      args = ["daily"]
+      cron = var.daily_cron
+      # The first run loads daily bars since 2016 for every ETF. A run that times out resumes on the next one.
+      timeout = "10800s"
     }
     data-backfill = {
       args = ["backfill"]
@@ -219,6 +220,13 @@ resource "google_project_iam_member" "job_bq" {
   member  = "serviceAccount:${google_service_account.job.email}"
 }
 
+# ui_build downloads query results through the BigQuery Storage API.
+resource "google_project_iam_member" "job_bq_read_session" {
+  project = var.project_id
+  role    = "roles/bigquery.readSessionUser"
+  member  = "serviceAccount:${google_service_account.job.email}"
+}
+
 # Required by dbt_bigquery_monitoring to read INFORMATION_SCHEMA.JOBS.
 resource "google_project_iam_member" "job_bq_resource_viewer" {
   project = var.project_id
@@ -271,18 +279,21 @@ resource "google_cloud_run_v2_job" "bot" {
       containers {
         image = var.image
         args  = each.value.args
+        # /tmp is memory on Cloud Run. ui_build keeps the Parquet and DuckDB files there.
+        resources {
+          limits = {
+            cpu    = "2"
+            memory = "8Gi"
+          }
+        }
 
         env {
           name  = "BOT_CONFIG"
           value = "/app/config.yml"
         }
         env {
-          name  = "GCP_PROJECT"
+          name  = "GCP_PROJECT_ID"
           value = var.project_id
-        }
-        env {
-          name  = "BQ_DATASET"
-          value = google_bigquery_dataset.layer["external"].dataset_id
         }
         env {
           name  = "BQ_LOCATION"
@@ -489,19 +500,23 @@ resource "google_cloud_run_v2_service" "dashboard" {
   template {
     service_account = google_service_account.dashboard.email
     scaling {
-      min_instance_count = 0
+      # Always warm: a cold start downloads the whole DuckDB file.
+      min_instance_count = 1
       max_instance_count = 2
     }
     containers {
       image = var.dashboard_image
+      # /tmp is memory. A refresh briefly holds the old and the new DuckDB file.
+      resources {
+        limits = {
+          cpu    = "1"
+          memory = "2Gi"
+        }
+      }
       # Read by src/app.py. The data jobs use the same names.
       env {
-        name  = "GCP_PROJECT"
+        name  = "GCP_PROJECT_ID"
         value = var.project_id
-      }
-      env {
-        name  = "BQ_DATASET"
-        value = google_bigquery_dataset.layer["external"].dataset_id
       }
       env {
         name  = "BQ_LOCATION"

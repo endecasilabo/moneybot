@@ -196,9 +196,16 @@ type BarPoint = {
   close: number;
   volume: number;
 };
+type Signal = { time: number; action: 'buy' | 'sell'; price: number };
 type SchemaMap = Record<string, string[]>;
 type BarsInterval = '1H' | '1D' | '1W' | '1M';
-type Tab = 'health' | 'bars' | 'sql';
+type Strategy = 'none' | 'scherman';
+type Tab = 'health' | 'bars' | 'sql' | 'glossary-indicators' | 'glossary-strategies';
+
+const STRATEGIES: { key: Strategy; label: string }[] = [
+  { key: 'none', label: 'No strategy' },
+  { key: 'scherman', label: 'Scherman' },
+];
 type Indicator =
   | 'sma'
   | 'sma50'
@@ -292,22 +299,182 @@ WHERE timeframe = '${interval}'
 ORDER BY ts ASC`;
 };
 
+// The API maximum. Fits every ticker and the longest candle history.
+const UI_MAX_ROWS = 20000;
+
 const queryUi = async (duckSql: string, bqSql: string): Promise<QueryResult> => {
   const res = await fetch('/api/ui/sql', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ sql: duckSql }),
+    body: JSON.stringify({ sql: duckSql, max_rows: UI_MAX_ROWS }),
   });
   if (res.ok) return res.json() as Promise<QueryResult>;
   if (res.status !== 503) throw new Error(await res.text());
   const fb = await fetch('/api/sql', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ sql: bqSql }),
+    body: JSON.stringify({ sql: bqSql, max_rows: UI_MAX_ROWS }),
   });
   if (!fb.ok) throw new Error(await fb.text());
   return fb.json() as Promise<QueryResult>;
 };
+
+const NO_SIGNALS: Signal[] = [];
+
+// Fallback when mart.mart_signals (DuckDB) is unavailable (e.g. local BigQuery mode).
+// Mirrors services/data/src/strategy.py, using an expanding SMA window before 200 bars
+// (matching the chart's own SMA lines) so signals render across the full loaded series.
+function replayScherman(bars: BarPoint[]): Signal[] {
+  const trendW = 200;
+  const exitW = 5;
+  const downDays = 3;
+  const signals: Signal[] = [];
+  let inPos = false;
+  const dayKey = (d: Date) => {
+    const p = etParts(d);
+    return p.y * 10000 + p.mo * 100 + p.day;
+  };
+  const today = dayKey(new Date());
+  const mean = (start: number, end: number) => {
+    let s = 0;
+    for (let j = start; j < end; j++) s += bars[j].close;
+    return s / (end - start);
+  };
+  for (let i = downDays; i < bars.length; i++) {
+    // Today's bar is not confirmed yet, same as replay() in Python.
+    if (dayKey(new Date(bars[i].time * 1000)) >= today) break;
+    const close = bars[i].close;
+    const w = Math.min(i, trendW);
+    const smaTrend = mean(i - w + 1, i + 1);
+    const smaTrendPrev = mean(i - w, i);
+    const smaExit = mean(Math.max(0, i - exitW + 1), i + 1);
+    if (inPos) {
+      if (close > smaExit) {
+        inPos = false;
+        signals.push({ time: bars[i].time, action: 'sell', price: close });
+      }
+    } else if (smaTrend > smaTrendPrev) {
+      let pullback = true;
+      for (let k = 0; k < downDays; k++) {
+        if (bars[i - k].close >= bars[i - k - 1].close) {
+          pullback = false;
+          break;
+        }
+      }
+      if (pullback) {
+        inPos = true;
+        signals.push({ time: bars[i].time, action: 'buy', price: close });
+      }
+    }
+  }
+  return signals;
+}
+
+const SCHERMAN_CODE = `def decide(
+    closes: list[float],
+    last: float,
+    in_position: bool,
+    trend_window: int = 200,
+    exit_window: int = 5,
+    down_days: int = 3,
+) -> str:
+    """Evaluate one bar using the Scherman market-on-close rules.
+
+    Args:
+        closes: Completed session closes, oldest first.
+        last: Current bar close (or last trade before the close).
+        in_position: Whether a long position is currently open.
+        trend_window: Lookback length for the long-term trend SMA.
+        exit_window: Lookback length for the short-term exit SMA.
+        down_days: Consecutive lower closes required to enter.
+
+    Returns:
+        Action to take at the close: "buy", "sell", or "hold".
+    """
+    # Compute today's and yesterday's long-term trend SMAs.
+    sma_trend = mean(closes[-(trend_window - 1) :] + [last])
+    sma_trend_prev = mean(closes[-trend_window:])
+
+    # Compute the short-term exit SMA including today's close.
+    sma_exit = mean(closes[-(exit_window - 1) :] + [last])
+
+    # Check trend direction (strictly rising) and 3-day pullback.
+    trend_ok = sma_trend > sma_trend_prev
+    pullback_ok = last < closes[-1] < closes[-2] < closes[-3]
+
+    # Exit: close the long position on a bounce above the 5-bar SMA.
+    if in_position:
+        return "sell" if last > sma_exit else "hold"
+
+    # Entry: buy the pullback only when the long-term trend is rising.
+    if trend_ok and pullback_ok:
+        return "buy"
+
+    return "hold"
+
+
+def replay(
+    bars: list[dict],
+    today: date,
+) -> list[dict]:
+    """Simulate buy and sell signals over historical daily bars.
+
+    Args:
+        bars: Daily OHLCV bars ordered oldest first.
+        today: Current date in America/New_York; newer bars are skipped.
+
+    Returns:
+        List of simulated buy/sell signal records filled at each bar's close.
+    """
+    # Start flat with empty history before walking confirmed sessions.
+    signals: list[dict] = []
+    closes: list[float] = []
+    in_position = False
+
+    for bar in bars:
+        # Skip today's unfinished session so signals only use confirmed closes.
+        if bar["bar_date"] >= today:
+            break
+
+        # Evaluate the rules with all prior closes plus this bar's close.
+        action = decide(closes, bar["close"], in_position)
+        closes.append(bar["close"])
+
+        # Record simulated fill at the official close and flip position state.
+        if action != "hold":
+            in_position = action == "buy"
+            signals.append(...)
+
+    return signals`;
+
+function highlightPython(code: string) {
+  const re =
+    /("""[\s\S]*?""")|(#.*$)|("(?:[^"\\]|\\.)*")|\b(def|if|else|return|for|in|and|or|not|break|True|False|None)\b|\b(\d+)\b/gm;
+  const nodes: React.ReactNode[] = [];
+  let last = 0;
+  let k = 0;
+  for (const m of code.matchAll(re)) {
+    const idx = m.index ?? 0;
+    if (idx > last) nodes.push(code.slice(last, idx));
+    const cls = m[1]
+      ? 'text-neutral-500 italic'
+      : m[2]
+        ? 'text-neutral-400 italic'
+        : m[3]
+          ? 'text-emerald-700'
+          : m[4]
+            ? 'font-medium text-purple-700'
+            : 'text-blue-700';
+    nodes.push(
+      <span key={k++} className={cls}>
+        {m[0]}
+      </span>,
+    );
+    last = idx + m[0].length;
+  }
+  if (last < code.length) nodes.push(code.slice(last));
+  return nodes;
+}
 
 const fmtMillions = (v: number) => `${(v / 1e6).toFixed(2)}M`;
 
@@ -315,20 +482,35 @@ function CandlestickChart({
   rows,
   error,
   intraday,
+  days,
+  signals,
   indicators,
   onToggleMacd,
 }: {
   rows: BarPoint[] | null;
   error: string;
   intraday: boolean;
+  days: number;
+  signals: Signal[];
   indicators: IndicatorState;
   onToggleMacd: () => void;
 }) {
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const visibleRangeRef = useRef<{ from: number; to: number } | null>(null);
+  const viewKeyRef = useRef<{ rows: BarPoint[] | null; intraday: boolean; days: number } | null>(null);
 
   useEffect(() => {
     const el = containerRef.current;
     if (!el || !rows || rows.length === 0) return;
+
+    const prevKey = viewKeyRef.current;
+    const sameView =
+      prevKey !== null &&
+      prevKey.rows === rows &&
+      prevKey.intraday === intraday &&
+      prevKey.days === days;
+    viewKeyRef.current = { rows, intraday, days };
+    if (!sameView) visibleRangeRef.current = null;
 
     const chart = createChart(el, {
       width: el.clientWidth,
@@ -346,14 +528,16 @@ function CandlestickChart({
         timeVisible: intraday,
         secondsVisible: false,
         borderColor: '#e5e5e5',
+        fixRightEdge: true,
       },
       leftPriceScale: {
         visible: true,
         borderColor: '#e5e5e5',
-        minimumWidth: 82,
+        minimumWidth: 96,
       },
       rightPriceScale: {
         borderColor: '#e5e5e5',
+        minimumWidth: 82,
       },
     });
 
@@ -387,6 +571,113 @@ function CandlestickChart({
         close: r.close,
       })),
     );
+    const trades: { buy: Signal; sell: Signal }[] = [];
+    for (let i = 0; i + 1 < signals.length; i++) {
+      if (signals[i].action === 'buy' && signals[i + 1].action === 'sell') {
+        trades.push({ buy: signals[i], sell: signals[i + 1] });
+        i++;
+      }
+    }
+    if (signals.length > 0) {
+      const tradeOverlay: ISeriesPrimitive<Time> = {
+        paneViews: () => [
+          {
+            zOrder: () => 'bottom',
+            renderer: () => ({
+              draw: (target) => {
+                target.useBitmapCoordinateSpace(
+                  ({ context, horizontalPixelRatio, verticalPixelRatio }) => {
+                    const ts = chart.timeScale();
+                    for (const { buy, sell } of trades) {
+                      const x1 = ts.timeToCoordinate(buy.time as UTCTimestamp);
+                      const x2 = ts.timeToCoordinate(sell.time as UTCTimestamp);
+                      const y1 = candles.priceToCoordinate(buy.price);
+                      const y2 = candles.priceToCoordinate(sell.price);
+                      if (x1 === null || x2 === null || y1 === null || y2 === null)
+                        continue;
+                      const bx1 = x1 * horizontalPixelRatio;
+                      const bx2 = x2 * horizontalPixelRatio;
+                      const by1 = y1 * verticalPixelRatio;
+                      const by2 = y2 * verticalPixelRatio;
+                      const win = sell.price >= buy.price;
+                      context.save();
+                      context.fillStyle = win
+                        ? 'rgba(22, 163, 74, 0.14)'
+                        : 'rgba(220, 38, 38, 0.14)';
+                      context.fillRect(
+                        Math.min(bx1, bx2),
+                        Math.min(by1, by2),
+                        Math.max(2, Math.abs(bx2 - bx1)),
+                        Math.max(2, Math.abs(by2 - by1)),
+                      );
+                      context.strokeStyle = win ? '#16a34a' : '#dc2626';
+                      context.lineWidth = 1;
+                      context.setLineDash([4, 3]);
+                      context.beginPath();
+                      context.moveTo(bx1, by1);
+                      context.lineTo(bx2, by2);
+                      context.stroke();
+                      context.restore();
+                    }
+                  },
+                );
+              },
+            }),
+          },
+          {
+            zOrder: () => 'top',
+            renderer: () => ({
+              draw: (target) => {
+                target.useBitmapCoordinateSpace(
+                  ({ context, horizontalPixelRatio, verticalPixelRatio }) => {
+                    const ts = chart.timeScale();
+                    const halfW = 4.5 * horizontalPixelRatio;
+                    const h = 7 * verticalPixelRatio;
+                    const topY = 10 * verticalPixelRatio;
+                    const dotR = 2.5 * horizontalPixelRatio;
+                    for (const s of signals) {
+                      const x = ts.timeToCoordinate(s.time as UTCTimestamp);
+                      if (x === null) continue;
+                      const bx = x * horizontalPixelRatio;
+                      context.save();
+                      context.fillStyle =
+                        s.action === 'buy' ? '#16a34a' : '#dc2626';
+                      context.beginPath();
+                      if (s.action === 'buy') {
+                        context.moveTo(bx, topY);
+                        context.lineTo(bx - halfW, topY + h);
+                        context.lineTo(bx + halfW, topY + h);
+                      } else {
+                        context.moveTo(bx, topY + h);
+                        context.lineTo(bx - halfW, topY);
+                        context.lineTo(bx + halfW, topY);
+                      }
+                      context.closePath();
+                      context.fill();
+                      const y = candles.priceToCoordinate(s.price);
+                      if (y !== null) {
+                        context.fillStyle = '#0a0a0a';
+                        context.beginPath();
+                        context.arc(
+                          bx,
+                          y * verticalPixelRatio,
+                          dotR,
+                          0,
+                          Math.PI * 2,
+                        );
+                        context.fill();
+                      }
+                      context.restore();
+                    }
+                  },
+                );
+              },
+            }),
+          },
+        ],
+      };
+      candles.attachPrimitive(tradeOverlay);
+    }
     volume.setData(
       ordered.map((r) => ({
         time: r.time as UTCTimestamp,
@@ -448,12 +739,16 @@ function CandlestickChart({
           lineWidth: 1,
           lineStyle: 2,
           priceLineVisible: false,
+          lastValueVisible: false,
+          autoscaleInfoProvider: () => null,
         });
         const loLine = chart.addSeries(LineSeries, {
           color: '#737373',
           lineWidth: 1,
           lineStyle: 2,
           priceLineVisible: false,
+          lastValueVisible: false,
+          autoscaleInfoProvider: () => null,
         });
         upLine.setData(bbUp);
         loLine.setData(bbLo);
@@ -843,7 +1138,19 @@ function CandlestickChart({
       });
     }
 
-    chart.timeScale().fitContent();
+    // All bars are loaded so indicators warm up. Restore pan/zoom on indicator/strategy toggles.
+    if (visibleRangeRef.current) {
+      chart.timeScale().setVisibleLogicalRange(visibleRangeRef.current);
+    } else {
+      const last = ordered[ordered.length - 1].time;
+      chart.timeScale().setVisibleRange({
+        from: Math.max(ordered[0].time, last - days * 86400) as UTCTimestamp,
+        to: last as UTCTimestamp,
+      });
+    }
+    chart.timeScale().subscribeVisibleLogicalRangeChange((range) => {
+      if (range) visibleRangeRef.current = range;
+    });
 
     const ro = new ResizeObserver(() => {
       if (containerRef.current) {
@@ -859,7 +1166,42 @@ function CandlestickChart({
       ro.disconnect();
       chart.remove();
     };
-  }, [rows, indicators, intraday]);
+  }, [rows, indicators, intraday, days, signals]);
+
+  const tradeWindows = useMemo(() => {
+    const closed: { sellTime: number; buy: number; sell: number }[] = [];
+    for (let i = 0; i + 1 < signals.length; i++) {
+      if (signals[i].action === 'buy' && signals[i + 1].action === 'sell') {
+        closed.push({
+          sellTime: signals[i + 1].time,
+          buy: signals[i].price,
+          sell: signals[i + 1].price,
+        });
+        i++;
+      }
+    }
+    const lastTime =
+      rows && rows.length > 0 ? rows[rows.length - 1].time : 0;
+    const summarize = (days: number | null) => {
+      const cutoff = days === null ? -Infinity : lastTime - days * 86400;
+      let count = 0;
+      let pnl = 0;
+      let equity = 1;
+      for (const t of closed) {
+        if (t.sellTime < cutoff) continue;
+        count++;
+        pnl += t.sell - t.buy;
+        if (t.buy > 0) equity *= t.sell / t.buy;
+      }
+      return { count, pnl, pct: (equity - 1) * 100 };
+    };
+    return [
+      { label: '1W', ...summarize(7) },
+      { label: '1M', ...summarize(30) },
+      { label: '3M', ...summarize(90) },
+      { label: 'All', ...summarize(null) },
+    ];
+  }, [signals, rows]);
 
   return (
     <div className="relative flex min-h-0 flex-1 flex-col rounded-lg border p-3">
@@ -872,6 +1214,28 @@ function CandlestickChart({
       )}
       {rows && rows.length > 0 && (
         <>
+          <div className="flex min-h-6 flex-wrap items-center gap-x-4 gap-y-1 pb-2 font-mono text-[11px] text-muted-foreground">
+            {signals.length > 0 &&
+              tradeWindows.map((w) => (
+                <span key={w.label}>
+                  {w.label}:{' '}
+                  {w.count === 0 ? (
+                    <span>—</span>
+                  ) : (
+                    <span
+                      className={
+                        w.pnl >= 0
+                          ? 'font-semibold text-green-600'
+                          : 'font-semibold text-red-600'
+                      }
+                    >
+                      {w.pct >= 0 ? '+' : ''}
+                      {w.pct.toFixed(1)}%
+                    </span>
+                  )}
+                </span>
+              ))}
+          </div>
           <div ref={containerRef} className="min-h-0 w-full flex-1" />
           <button
             type="button"
@@ -1066,6 +1430,7 @@ export default function App() {
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [dataOpen, setDataOpen] = useState(true);
   const [screenersOpen, setScreenersOpen] = useState(true);
+  const [glossaryOpen, setGlossaryOpen] = useState(true);
   const [tab, setTab] = useState<Tab>('bars');
   const [schemaOpen, setSchemaOpen] = useState(true);
   const [schema, setSchema] = useState<SchemaMap>({});
@@ -1090,16 +1455,21 @@ export default function App() {
   >([]);
   const [assetType, setAssetType] = useState('ETF');
   const [ticker, setTicker] = useState('');
+  const [tickerOpen, setTickerOpen] = useState(false);
+  const [tickerQuery, setTickerQuery] = useState('');
+  const tickerBoxRef = useRef<HTMLDivElement | null>(null);
   const [barsDays, setBarsDays] = useState(90);
   const [barsInterval, setBarsInterval] = useState<BarsInterval>('1D');
+  const [strategy, setStrategy] = useState<Strategy>('none');
+  const [showStrategyCode, setShowStrategyCode] = useState(false);
   const [indicators, setIndicators] = useState<IndicatorState>({
-    sma: true,
+    sma: false,
     sma50: false,
     sma200: false,
     ema: false,
     vwap: false,
     bb: false,
-    macd: true,
+    macd: false,
     rsi: false,
     stoch: false,
     cci: false,
@@ -1111,6 +1481,7 @@ export default function App() {
   const [assetsMap, setAssetsMap] = useState<
     Record<string, { name: string; exchange: string }>
   >({});
+  const [signals, setSignals] = useState<Signal[]>(NO_SIGNALS);
   const [barsError, setBarsError] = useState('');
   const barsCacheRef = useRef<Map<string, { bars: BarPoint[]; ts: number }>>(
     new Map(),
@@ -1213,6 +1584,39 @@ export default function App() {
     [tickerMeta, assetType],
   );
 
+  const filteredTickers = useMemo(() => {
+    const terms = tickerQuery.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    if (terms.length === 0) return tickers.slice(0, 60);
+    const q = terms.join(' ');
+    const matched = tickers.filter((sym) => {
+      const meta = assetsMap[sym];
+      const hay = `${sym} ${meta?.name ?? ''} ${meta?.exchange ?? ''}`.toLowerCase();
+      return terms.every((t) => hay.includes(t));
+    });
+    matched.sort((a, b) => {
+      const al = a.toLowerCase();
+      const bl = b.toLowerCase();
+      const aExact = al === q ? 0 : al.startsWith(q) ? 1 : 2;
+      const bExact = bl === q ? 0 : bl.startsWith(q) ? 1 : 2;
+      return aExact - bExact || a.localeCompare(b);
+    });
+    return matched.slice(0, 60);
+  }, [tickers, tickerQuery, assetsMap]);
+
+  useEffect(() => {
+    if (!tickerOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (
+        tickerBoxRef.current &&
+        !tickerBoxRef.current.contains(e.target as Node)
+      ) {
+        setTickerOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onDown);
+    return () => document.removeEventListener('mousedown', onDown);
+  }, [tickerOpen]);
+
   useEffect(() => {
     if (tickers.length === 0) return;
     setTicker((prev) =>
@@ -1226,7 +1630,7 @@ export default function App() {
       'SELECT symbol, name, exchange, asset_type FROM mart.mart_tickers ORDER BY symbol';
     const bqTickers = `SELECT symbol, name, exchange,
   IF(
-    REGEXP_CONTAINS(UPPER(name), r'ETF|\\bETC\\b|\\bETN\\b|TRUST'),
+    REGEXP_CONTAINS(UPPER(name), r'ETF|\\bETC\\b|\\bETN\\b|TRUST|FUND'),
     'ETF',
     INITCAP(REPLACE(asset_class, '_', ' '))
   ) AS asset_type
@@ -1301,12 +1705,53 @@ ORDER BY time ASC`;
     };
   }, [signedIn, tab, ticker, barsInterval]);
 
-  const visibleBarRows = useMemo(() => {
-    if (!barRows) return null;
-    if (barsDays >= 90 || barRows.length === 0) return barRows;
-    const cutoff = barRows[barRows.length - 1].time - barsDays * 86400;
-    return barRows.filter((r) => r.time >= cutoff);
-  }, [barRows, barsDays]);
+  const showSignals =
+    strategy !== 'none' && Boolean(ticker) && /^[A-Z0-9._-]+$/.test(ticker);
+
+  useEffect(() => {
+    if (!signedIn || tab !== 'bars' || !showSignals) return;
+    if (barsInterval !== '1D') {
+      setSignals(
+        strategy === 'scherman' && barRows
+          ? replayScherman(barRows)
+          : NO_SIGNALS,
+      );
+      return;
+    }
+    let cancelled = false;
+    fetch('/api/ui/sql', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        sql: `SELECT time, action, price FROM mart.mart_signals WHERE symbol = '${ticker}' ORDER BY time`,
+      }),
+    })
+      .then((r) => {
+        if (!r.ok) throw new Error('no signals');
+        return r.json() as Promise<QueryResult>;
+      })
+      .then((d) => {
+        if (cancelled) return;
+        setSignals(
+          d.rows.map((r) => ({
+            time: Number(r.time),
+            action: r.action === 'buy' ? 'buy' : 'sell',
+            price: Number(r.price),
+          })),
+        );
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setSignals(
+          strategy === 'scherman' && barRows
+            ? replayScherman(barRows)
+            : NO_SIGNALS,
+        );
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [signedIn, tab, showSignals, ticker, strategy, barRows, barsInterval]);
 
   if (email === null) {
     return null;
@@ -1415,6 +1860,42 @@ ORDER BY time ASC`;
                   }`}
                 >
                   Candlesticks
+                </button>
+              </div>
+            )}
+            <button
+              type="button"
+              onClick={() => setGlossaryOpen((v) => !v)}
+              className="mt-1 flex w-full items-center justify-between rounded-md px-2 py-1.5 text-left font-medium hover:bg-muted"
+            >
+              <span>Glossary</span>
+              <span className="text-xs text-muted-foreground">
+                {glossaryOpen ? '▾' : '▸'}
+              </span>
+            </button>
+            {glossaryOpen && (
+              <div className="mt-1 space-y-0.5 pl-3">
+                <button
+                  type="button"
+                  onClick={() => setTab('glossary-indicators')}
+                  className={`flex w-full items-center rounded-md px-2 py-1.5 text-left text-xs font-medium ${
+                    tab === 'glossary-indicators'
+                      ? 'bg-muted'
+                      : 'text-muted-foreground hover:bg-muted'
+                  }`}
+                >
+                  Indicators
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTab('glossary-strategies')}
+                  className={`flex w-full items-center rounded-md px-2 py-1.5 text-left text-xs font-medium ${
+                    tab === 'glossary-strategies'
+                      ? 'bg-muted'
+                      : 'text-muted-foreground hover:bg-muted'
+                  }`}
+                >
+                  Strategies
                 </button>
               </div>
             )}
@@ -1609,30 +2090,74 @@ ORDER BY time ASC`;
                     <path d="M4.5 6.5 8 10l3.5-3.5" />
                   </svg>
                 </div>
-                <div className="relative inline-flex items-center">
-                  <select
+                <div ref={tickerBoxRef} className="relative inline-flex items-center">
+                  <button
+                    type="button"
                     aria-label="Ticker"
-                    value={ticker}
-                    onChange={(e) => setTicker(e.target.value)}
-                    className="h-8 appearance-none rounded-md border bg-background pl-2.5 pr-7 font-mono text-xs cursor-pointer hover:bg-muted/60 focus:outline-none"
+                    onClick={() => {
+                      setTickerOpen((v) => !v);
+                      setTickerQuery('');
+                    }}
+                    className="inline-flex h-8 min-w-20 items-center justify-between gap-2 rounded-md border bg-background px-2.5 font-mono text-xs cursor-pointer hover:bg-muted/60 focus:outline-none"
                   >
-                    {tickers.map((t) => (
-                      <option key={t} value={t}>
-                        {t}
-                      </option>
-                    ))}
-                  </select>
-                  <svg
-                    viewBox="0 0 16 16"
-                    className="pointer-events-none absolute right-2 h-3.5 w-3.5 text-muted-foreground"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="1.75"
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                  >
-                    <path d="M4.5 6.5 8 10l3.5-3.5" />
-                  </svg>
+                    <span>{ticker || 'Ticker'}</span>
+                    <svg
+                      viewBox="0 0 16 16"
+                      className="h-3.5 w-3.5 text-muted-foreground"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="1.75"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    >
+                      <path d="M4.5 6.5 8 10l3.5-3.5" />
+                    </svg>
+                  </button>
+                  {tickerOpen && (
+                    <div className="absolute left-0 top-full z-50 mt-1 w-80 rounded-md border bg-background p-1.5 shadow-md">
+                      <input
+                        type="text"
+                        autoFocus
+                        value={tickerQuery}
+                        onChange={(e) => setTickerQuery(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Escape') setTickerOpen(false);
+                          else if (e.key === 'Enter' && filteredTickers.length > 0) {
+                            setTicker(filteredTickers[0]);
+                            setTickerOpen(false);
+                          }
+                        }}
+                        placeholder="Search symbol or name (e.g. vanguard bond)"
+                        className="mb-1.5 h-8 w-full rounded border bg-background px-2 text-xs focus:outline-none"
+                      />
+                      <div className="max-h-64 overflow-y-auto">
+                        {filteredTickers.length === 0 ? (
+                          <div className="px-2 py-2 text-xs text-muted-foreground">
+                            No matches
+                          </div>
+                        ) : (
+                          filteredTickers.map((t) => (
+                            <button
+                              key={t}
+                              type="button"
+                              onClick={() => {
+                                setTicker(t);
+                                setTickerOpen(false);
+                              }}
+                              className={`flex w-full items-baseline justify-between gap-2 rounded px-2 py-1 text-left text-xs hover:bg-muted ${
+                                t === ticker ? 'bg-muted font-medium' : ''
+                              }`}
+                            >
+                              <span className="shrink-0 font-mono">{t}</span>
+                              <span className="truncate text-[11px] text-muted-foreground">
+                                {assetsMap[t]?.name ?? ''}
+                              </span>
+                            </button>
+                          ))
+                        )}
+                      </div>
+                    </div>
+                  )}
                 </div>
                 <details
                   ref={indicatorsRef}
@@ -1669,6 +2194,9 @@ ORDER BY time ASC`;
                     </svg>
                   </summary>
                   <div className="absolute left-0 z-50 mt-1 w-52 space-y-1 rounded-md border bg-background p-2 shadow-md">
+                    <div className="px-1 pt-0.5 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
+                      Indicators
+                    </div>
                     {INDICATORS.map((ind) => (
                       <label
                         key={ind.key}
@@ -1710,6 +2238,28 @@ ORDER BY time ASC`;
                         </span>
                       </label>
                     ))}
+                    <div className="mt-2 border-t pt-1.5">
+                      <div className="px-1 pb-0.5 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
+                        Strategy
+                      </div>
+                      {STRATEGIES.filter((s) => s.key !== 'none').map((s) => (
+                        <label
+                          key={s.key}
+                          className="flex cursor-pointer items-center gap-2 rounded px-1 py-1 font-mono text-xs hover:bg-muted"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={strategy === s.key}
+                            onChange={() =>
+                              setStrategy((prev) =>
+                                prev === s.key ? 'none' : s.key,
+                              )
+                            }
+                          />
+                          <span>{s.label}</span>
+                        </label>
+                      ))}
+                    </div>
                   </div>
                 </details>
                 {assetsMap[ticker] && (
@@ -1765,14 +2315,158 @@ ORDER BY time ASC`;
                 </div>
               </div>
               <CandlestickChart
-                rows={visibleBarRows}
+                rows={barRows}
                 intraday={barsInterval === '1H'}
+                days={barsDays}
+                signals={showSignals ? signals : NO_SIGNALS}
                 error={barsError}
                 indicators={indicators}
                 onToggleMacd={() =>
                   setIndicators((prev) => ({ ...prev, macd: !prev.macd }))
                 }
               />
+            </div>
+          </main>
+        ) : tab === 'glossary-indicators' ? (
+          <main className="flex-1 overflow-y-auto p-6">
+            <div className="mx-auto max-w-4xl space-y-4">
+              <div>
+                <h1 className="text-lg font-semibold tracking-tight">
+                  Indicators
+                </h1>
+                <p className="text-xs text-muted-foreground">
+                  All technical indicators available on the Candlesticks chart.
+                  Computed on full loaded history so warm-up windows stay
+                  accurate on short ranges.
+                </p>
+              </div>
+              <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                {[
+                  ...INDICATORS,
+                  {
+                    key: 'macd',
+                    label: 'MACD (12, 26, 9)',
+                    tip: 'Moving Average Convergence Divergence: EMA12 minus EMA26, with a 9-period EMA signal line and histogram in a lower pane.',
+                  },
+                ].map((ind) => (
+                  <div
+                    key={ind.key}
+                    className="rounded-lg border bg-card p-3.5 space-y-1"
+                  >
+                    <div className="font-mono text-xs font-semibold">
+                      {ind.label}
+                    </div>
+                    <p className="text-xs leading-relaxed text-muted-foreground">
+                      {ind.tip}
+                    </p>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </main>
+        ) : tab === 'glossary-strategies' ? (
+          <main className="flex-1 overflow-y-auto p-6">
+            <div className="mx-auto max-w-4xl space-y-4">
+              <div>
+                <h1 className="text-lg font-semibold tracking-tight">
+                  Strategies
+                </h1>
+                <p className="text-xs text-muted-foreground">
+                  Trading rules replayed as simulated signals on the chart.
+                  Currently read-only; no live orders are sent.
+                </p>
+              </div>
+              <div className="rounded-lg border bg-card p-5 space-y-4">
+                <div className="flex items-center justify-between gap-2">
+                  <h2 className="font-mono text-sm font-semibold">
+                    Scherman (Market-on-Close Mean Reversion)
+                  </h2>
+                  <button
+                    type="button"
+                    onClick={() => setShowStrategyCode((v) => !v)}
+                    title="View source code"
+                    className="rounded border bg-background px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground hover:bg-muted hover:text-foreground"
+                  >
+                    &lt;/&gt; src
+                  </button>
+                </div>
+                {showStrategyCode && (
+                  <pre className="overflow-x-auto rounded-md border bg-neutral-50 p-3.5 font-mono text-[11px] leading-relaxed text-neutral-800">
+                    <code>{highlightPython(SCHERMAN_CODE)}</code>
+                  </pre>
+                )}
+
+                <div className="space-y-1">
+                  <h3 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+                    Origin
+                  </h3>
+                  <p className="text-xs leading-relaxed text-muted-foreground">
+                    Based on the public market-on-close pattern described by
+                    Iván Scherman in his 2024 Business Insider interview (a
+                    simplified SPY ETF replica; his 2023 World Cup futures
+                    models are not published). Designed to buy short-term
+                    pullbacks inside a rising long-term trend and exit on a
+                    quick bounce.
+                  </p>
+                </div>
+
+                <div className="space-y-1">
+                  <h3 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+                    Rules
+                  </h3>
+                  <ul className="list-disc space-y-1 pl-4 text-xs text-muted-foreground">
+                    <li>
+                      <span className="font-medium text-foreground">
+                        Trend filter:
+                      </span>{' '}
+                      today&apos;s 200-bar SMA must be strictly above
+                      yesterday&apos;s 200-bar SMA.
+                    </li>
+                    <li>
+                      <span className="font-medium text-foreground">
+                        Buy (entry):
+                      </span>{' '}
+                      flat, trend is on, and 3 consecutive down closes (each
+                      close lower than the previous).
+                    </li>
+                    <li>
+                      <span className="font-medium text-foreground">
+                        Sell (exit):
+                      </span>{' '}
+                      in position and close rises above the 5-bar SMA.
+                    </li>
+                    <li>
+                      <span className="font-medium text-foreground">
+                        Positioning:
+                      </span>{' '}
+                      long-only, one position at a time, no stop-loss, no
+                      margin.
+                    </li>
+                  </ul>
+                </div>
+
+                <div className="space-y-1">
+                  <h3 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+                    Code &amp; Simulation
+                  </h3>
+                  <p className="text-xs leading-relaxed text-muted-foreground">
+                    <code className="font-mono text-foreground">decide()</code>{' '}
+                    evaluates one bar from prior closes + current close +
+                    position state and returns{' '}
+                    <code className="font-mono text-foreground">
+                      buy | sell | hold
+                    </code>{' '}
+                    with a reason.{' '}
+                    <code className="font-mono text-foreground">replay()</code>{' '}
+                    walks confirmed bars in order (skipping today&apos;s
+                    unfinished bar) and records simulated fills at each
+                    bar&apos;s close. On the chart, green/red triangles sit at
+                    the top, black dots mark exact entry/exit prices, shaded
+                    boxes show trade PnL, and the top bar summarizes compounded
+                    net % for 1W, 1M, 3M, and All.
+                  </p>
+                </div>
+              </div>
             </div>
           </main>
         ) : (

@@ -13,6 +13,8 @@ Pulls Alpaca bars and asset details into BigQuery, then runs dbt on them. One im
 | `src/bars.py` | Alpaca bars for one symbol and timeframe, written to `external.ext_bar` |
 | `src/assets.py` | Alpaca asset details for one symbol, written to `external.ext_asset` |
 | `src/dbt.py` | `DbtJob`: copies the dbt project to `/tmp`, runs `dbt deps`, then `dbt build` |
+| `src/strategy.py` | The SPY rules (`decide`) and their replay over stored daily bars (`replay`). Sends no orders |
+| `src/duck.py` | `DuckJob`: builds the dashboard DuckDB file, including the simulated signals in `mart_signals` |
 | `src/db.py` | BigQuery helpers. Writes the `ext_run` status row (`running`, then `ok` or `error`) |
 | `dbt/` | dbt project. Models in `models/external` (declared sources), `models/staging` (cleaned bars) |
 | `tests/` | `unittest` tests. `test_config.py` checks `config.yml` itself |
@@ -35,9 +37,9 @@ Bars are never written twice. Each run starts after the newest bar already store
 
 ## Config
 
-`config.yml` names env vars, not values. `env.GCP_PROJECT` means `os.environ["GCP_PROJECT"]`. Every name must exist in `environment.yml`. The job refuses to run unless `mode` is `live` and `feed` is `sip`. It also refuses a paper API URL.
+`config.yml` names env vars, not values. `env.GCP_PROJECT_ID` means `os.environ["GCP_PROJECT_ID"]`. Every name must exist in `environment.yml`, in lowercase. The job refuses to run unless `mode` is `live` and `feed` is `sip`. It also refuses a paper API URL.
 
-Env vars the job reads: `GCP_PROJECT`, `BQ_DATASET`, `BQ_LOCATION`, `ALPACA_KEY`, `ALPACA_SECRET`. In Cloud Run, `BQ_DATASET` is the `external` dataset.
+Env vars the job reads: `GCP_PROJECT_ID`, `BQ_LOCATION`, `ALPACA_KEY`, `ALPACA_SECRET`. Raw tables always live in the `external` dataset.
 
 `BOT_CONFIG` points at the config file. It defaults to `services/data/config.yml`, which works from the repo root.
 

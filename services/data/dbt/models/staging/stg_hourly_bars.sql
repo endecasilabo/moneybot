@@ -10,7 +10,12 @@
             'granularity': 'day'
         },
         cluster_by=['symbol', 'feed'],
-        tags=['freq.hourly', 'level.staging']
+        tags=[
+            'source.alpaca',
+            'freq.hourly',
+            'level.staging',
+            'engine.bigquery',
+        ],
     )
 }}
 

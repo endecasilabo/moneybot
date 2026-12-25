@@ -1,4 +1,4 @@
-# Printed after apply. The running job gets GCP_PROJECT, BQ_DATASET, and BQ_LOCATION from its container env.
+# Printed after apply. The running job gets GCP_PROJECT_ID and BQ_LOCATION from its container env.
 
 output "image_repository" {
   description = "Artifact Registry repository. Cloud Build pushes {service} and {service}-bedrock under it."
@@ -6,7 +6,7 @@ output "image_repository" {
 }
 
 output "dataset_id" {
-  description = "BigQuery dataset the jobs write. The job receives this as BQ_DATASET."
+  description = "BigQuery dataset the jobs write."
   value       = google_bigquery_dataset.layer["external"].dataset_id
 }
 

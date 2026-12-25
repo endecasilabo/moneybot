@@ -76,13 +76,13 @@ class TestConfig(unittest.TestCase):
         config = yaml.safe_load((ROOT / "services/data/config.yml").read_text())
         catalog = yaml.safe_load((ROOT / "environment.yml").read_text())
         prod = catalog["prod"]
-        roles = ("project", "dataset", "location", "alpaca_key", "alpaca_secret")
+        roles = ("project", "location", "alpaca_key", "alpaca_secret")
         names = []
         for role in roles:
             value = config["env"][role]
             self.assertTrue(value.startswith("env."))
             names.append(value.removeprefix("env."))
-        missing = [name for name in names if name not in prod]
+        missing = [name for name in names if name.lower() not in prod]
         self.assertEqual(missing, [])
         self.assertEqual(config["env"]["feed"], "sip")
         self.assertEqual(config["env"]["mode"], "live")

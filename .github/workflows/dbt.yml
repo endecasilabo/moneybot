@@ -22,8 +22,9 @@ jobs:
     runs-on: ubuntu-26.04
     permissions:
       contents: read
+      id-token: write # keyless login to GCP
     env:
-      GCP_PROJECT: ${{ secrets.GCP_PROJECT_ID }}
+      GCP_PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
       BQ_LOCATION: ${{ vars.BQ_LOCATION || 'US' }}
     steps:
       - name: Checkout
@@ -32,7 +33,8 @@ jobs:
       - name: Authenticate to GCP
         uses: google-github-actions/auth@v3
         with:
-          credentials_json: ${{ secrets.GCP_SA_KEY }}
+          workload_identity_provider: projects/126603762845/locations/global/workloadIdentityPools/github/providers/moneybot
+          service_account: moneybot-sa@${{ secrets.GCP_PROJECT_ID }}.iam.gserviceaccount.com
 
       - name: Set up uv
         uses: astral-sh/setup-uv@v10.3.3
@@ -52,7 +54,7 @@ jobs:
         working-directory: services/data/dbt
         run: |
           set -euo pipefail
-          test -n "$GCP_PROJECT"
+          test -n "$GCP_PROJECT_ID"
           dbt deps
           dbt debug
           dbt parse

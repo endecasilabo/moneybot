@@ -1,5 +1,6 @@
 import os
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -26,7 +27,7 @@ class TestApp(unittest.TestCase):
             with self.assertRaises(HTTPException) as ctx:
                 dash._bq()
         self.assertEqual(ctx.exception.status_code, 500)
-        self.assertEqual(ctx.exception.detail, "GCP_PROJECT is not set")
+        self.assertEqual(ctx.exception.detail, "GCP_PROJECT_ID is not set")
 
     def test_runs_returns_rows_newest_first(self):
         client = mock.Mock()
@@ -111,6 +112,69 @@ class TestApp(unittest.TestCase):
                 "rows": [{"symbol": "SPY", "asset_type": "ETF"}],
             },
         )
+
+    def test_stale_duckdb_is_served_while_the_new_one_downloads(self):
+        gate = threading.Event()
+
+        def download(target):
+            gate.wait(5)
+            Path(target).write_text("new")
+
+        blob = mock.Mock(generation=2)
+        blob.download_to_filename.side_effect = download
+        with tempfile.TemporaryDirectory() as tmp:
+            local = Path(tmp) / "dashboard.duckdb"
+            local.write_text("old")
+            with (
+                mock.patch.dict(os.environ, {"UI_BUCKET": "b", "DUCKDB_PATH": ""}),
+                mock.patch.object(dash, "_UI_DB_LOCAL", local),
+                mock.patch.dict(
+                    dash._ui_db_state, {"checked": float("-inf"), "generation": 1}
+                ),
+                mock.patch.object(dash.storage, "Client") as client,
+            ):
+                client.return_value.bucket.return_value.blob.return_value = blob
+                self.assertEqual(dash._ui_db_path().read_text(), "old")
+                gate.set()
+                with dash._ui_db_lock:  # held until the refresh ends
+                    self.assertEqual(local.read_text(), "new")
+
+    def test_max_rows_is_not_capped_at_the_console_default(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "dashboard.duckdb"
+            duckdb.connect(str(db)).close()
+            with mock.patch.dict(os.environ, {"DUCKDB_PATH": str(db)}):
+                req = dash.SqlRequest(sql="SELECT * FROM range(6000)", max_rows=20000)
+                self.assertEqual(len(dash.run_ui_sql(req)["rows"]), 6000)
+
+    def test_run_ui_sql_returns_full_daily_history(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "dashboard.duckdb"
+            with duckdb.connect(str(db)) as con:
+                con.execute(
+                    "CREATE TABLE bars AS SELECT range AS time FROM range(3000)"
+                )
+            with mock.patch.dict(os.environ, {"DUCKDB_PATH": str(db)}):
+                out = dash.run_ui_sql(
+                    dash.SqlRequest(sql="SELECT time FROM bars ORDER BY time")
+                )
+        self.assertEqual(len(out["rows"]), 3000)
+        self.assertEqual(out["rows"][-1], {"time": 2999})
+
+    def test_run_ui_sql_cannot_read_server_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "dashboard.duckdb"
+            secret = Path(tmp) / "secret.txt"
+            secret.write_text("hidden")
+            duckdb.connect(str(db)).close()
+            with mock.patch.dict(os.environ, {"DUCKDB_PATH": str(db)}):
+                for sql in (
+                    f"SELECT * FROM read_text('{secret}')",
+                    f"SET enable_external_access=true; SELECT * FROM read_text('{secret}')",
+                ):
+                    with self.assertRaises(HTTPException) as ctx:
+                        dash.run_ui_sql(dash.SqlRequest(sql=sql))
+                    self.assertEqual(ctx.exception.status_code, 400)
 
 
 if __name__ == "__main__":

@@ -13,8 +13,7 @@ import yaml
 from src.jobs import BarsJob, Config, Job, Spec
 
 ENV = {
-    "GCP_PROJECT": "p",
-    "BQ_DATASET": "external",
+    "GCP_PROJECT_ID": "p",
     "BQ_LOCATION": "US",
     "ALPACA_KEY": "key",
     "ALPACA_SECRET": "secret",
@@ -22,8 +21,7 @@ ENV = {
 
 VALID: dict[str, Any] = {
     "env": {
-        "project": "env.GCP_PROJECT",
-        "dataset": "env.BQ_DATASET",
+        "project": "env.GCP_PROJECT_ID",
         "location": "env.BQ_LOCATION",
         "alpaca_key": "env.ALPACA_KEY",
         "alpaca_secret": "env.ALPACA_SECRET",
@@ -87,7 +85,7 @@ class TestConfigLoad(unittest.TestCase):
     def test_bad_configs_stop_with_a_clear_message(self) -> None:
         cases: dict[str, tuple[Callable[[dict[str, Any]], None], str]] = {
             "env name without prefix": (
-                lambda r: r["env"].update(project="GCP_PROJECT"),
+                lambda r: r["env"].update(project="GCP_PROJECT_ID"),
                 "env.<NAME>",
             ),
             "env name empty": (lambda r: r["env"].update(project="env."), "env.<NAME>"),

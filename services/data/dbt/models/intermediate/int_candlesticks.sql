@@ -9,11 +9,42 @@
             'granularity': 'day',
         },
         cluster_by=['timeframe', 'symbol'],
-        tags=['freq.hourly', 'freq.daily', 'level.intermediate'],
+        tags=[
+            'source.alpaca',
+            'freq.hourly',
+            'freq.daily',
+            'level.intermediate',
+            'engine.bigquery',
+        ],
     )
 }}
 
-with hourly as (
+with
+{% if is_incremental() %}
+    hourly_cutoff as (
+        select
+            symbol,
+            timestamp_sub(max(ts), interval 1 day) as since
+        from {{ this }}
+        where timeframe = '1H'
+        group by symbol
+    ),
+
+    -- Latest week or month start, so in-progress 1W/1M candles re-aggregate.
+    daily_cutoff as (
+        select
+            symbol,
+            least(
+                date_trunc(max(bar_date), isoweek),
+                date_trunc(max(bar_date), month)
+            ) as since
+        from {{ this }}
+        where timeframe = '1D'
+        group by symbol
+    ),
+{% endif %}
+
+hourly as (
     select
         '1H' as timeframe,
         h.symbol,
@@ -26,11 +57,9 @@ with hourly as (
         h.volume
     from {{ ref('stg_hourly_bars') }} as h
     {% if is_incremental() %}
-        where h.ts >= (
-            select coalesce(timestamp_sub(max(prev.ts), interval 1 day), timestamp('2016-01-01'))
-            from {{ this }} as prev
-            where prev.timeframe = '1H'
-        )
+        -- Cutoff per symbol, so a new symbol brings its whole history.
+        left join hourly_cutoff as c on h.symbol = c.symbol
+        where c.since is null or h.ts >= c.since
     {% endif %}
 ),
 
@@ -46,19 +75,8 @@ daily_base as (
         date(d.ts) as bar_date
     from {{ ref('stg_daily_bars') }} as d
     {% if is_incremental() %}
-        -- Re-read from the latest week and month start so in-progress 1W/1M candles re-aggregate.
-        where date(d.ts) >= (
-            select
-                coalesce(
-                    least(
-                        date_trunc(max(prev.bar_date), isoweek),
-                        date_trunc(max(prev.bar_date), month)
-                    ),
-                    date('2016-01-01')
-                )
-            from {{ this }} as prev
-            where prev.timeframe = '1D'
-        )
+        left join daily_cutoff as c on d.symbol = c.symbol
+        where c.since is null or date(d.ts) >= c.since
     {% endif %}
 ),
 
