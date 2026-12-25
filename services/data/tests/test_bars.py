@@ -222,5 +222,36 @@ class TestCollect(unittest.TestCase):
         self.assertEqual(insert.call_args.args[3], [])
 
 
+class TestCollectMany(unittest.TestCase):
+    def collect(self, timeframe: str, flush: int) -> tuple:
+        symbols = [f"S{i}" for i in range(150)]
+        client = MagicMock()
+        client.get_stock_bars.side_effect = lambda request: {
+            symbol: [bar()] for symbol in request.symbol_or_symbols
+        }
+        with (
+            patch("src.bars.StockHistoricalDataClient", return_value=client),
+            patch("src.bars.DB.bounds", return_value={}),
+            patch("src.bars.DB.insert") as insert,
+            patch.object(Bars, "_FLUSH", flush),
+        ):
+            count = Bars.collect_many(
+                symbols, "sip", "ext_bar", timeframe, str(SCHEMA), 15, None, "k", "s"
+            )
+        sizes = [len(call.args[3]) for call in insert.call_args_list]
+        return count, sizes, client.get_stock_bars.call_args.args[0].start
+
+    def test_batches_share_a_write_until_the_flush_size(self) -> None:
+        self.assertEqual(self.collect("1Day", 1000)[:2], (150, [150]))
+        self.assertEqual(self.collect("1Day", 100)[:2], (150, [100, 50]))
+
+    def test_new_symbols_start_in_2016_daily_and_90_days_back_hourly(self) -> None:
+        self.assertEqual(self.collect("1Day", 1000)[2], datetime(2016, 1, 1))
+        wanted = datetime.now(UTC).replace(tzinfo=None) - timedelta(days=90)
+        self.assertLess(
+            abs(self.collect("1Hour", 1000)[2] - wanted), timedelta(seconds=5)
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

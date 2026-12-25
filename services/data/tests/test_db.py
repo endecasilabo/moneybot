@@ -1,4 +1,5 @@
 from datetime import UTC, datetime, timedelta, timezone
+from decimal import Decimal
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -18,13 +19,14 @@ COLUMNS = [
 ]
 
 
-def fake_client(insert_result: list | None = None) -> SimpleNamespace:
-    """A client with a default dataset and a recording insert_rows. No network."""
+def fake_client() -> MagicMock:
+    """A client with a default dataset that records its calls. No network."""
     dataset = SimpleNamespace(project="p", dataset_id="d")
-    return SimpleNamespace(
-        default_query_job_config=SimpleNamespace(default_dataset=dataset),
-        insert_rows=MagicMock(return_value=insert_result or []),
+    client = MagicMock()
+    client.default_query_job_config = bigquery.QueryJobConfig(
+        default_dataset=bigquery.DatasetReference(dataset.project, dataset.dataset_id)
     )
+    return client
 
 
 class TestIdent(unittest.TestCase):
@@ -88,22 +90,39 @@ class TestInsert(unittest.TestCase):
     def test_empty_rows_send_nothing(self) -> None:
         client = fake_client()
         DB.insert(client, "t", COLUMNS, [])
-        client.insert_rows.assert_not_called()
+        self.assertEqual(client.mock_calls, [])
 
-    def test_rows_go_out_in_chunks_of_500(self) -> None:
+    def test_loads_a_scratch_table_then_inserts_and_cleans_up(self) -> None:
         client = fake_client()
         DB.insert(client, "t", COLUMNS, [self.row() for _ in range(1201)])
-        sizes = [len(call.args[1]) for call in client.insert_rows.call_args_list]
-        self.assertEqual(sizes, [500, 500, 201])
-        self.assertEqual(client.insert_rows.call_args.args[0], "p.d.t")
+        rows, scratch = client.load_table_from_json.call_args.args
+        self.assertEqual(len(rows), 1201)
+        self.assertRegex(str(scratch), r"^p\.d\.t_load_[0-9a-f]{32}$")
+        self.assertEqual(
+            client.query.call_args.args[0],
+            "INSERT INTO `p.d.t` (`id`, `symbol`, `close`) "
+            f"SELECT `id`, `symbol`, `close` FROM `{scratch}`",
+        )
+        client.delete_table.assert_called_once_with(scratch, not_found_ok=True)
+        self.assertIsNotNone(client.create_table.call_args.args[0].expires)
 
-    def test_uuid_is_sent_as_string(self) -> None:
+    def test_values_are_sent_as_json_types(self) -> None:
         client = fake_client()
         value = uuid4()
-        DB.insert(client, "t", COLUMNS, [(value, "SPY", 1)])
-        sent = client.insert_rows.call_args.args[1][0]
-        self.assertEqual(sent, {"id": str(value), "symbol": "SPY", "close": 1})
-        self.assertIsInstance(UUID(sent["id"]), UUID)
+        columns = [*COLUMNS, {"name": "ts", "data_type": "timestamp"}]
+        ts = datetime(2016, 1, 4, 5, tzinfo=UTC)
+        DB.insert(client, "t", columns, [(value, "SPY", Decimal("1.12345678949"), ts)])
+        self.assertEqual(
+            client.load_table_from_json.call_args.args[0],
+            [
+                {
+                    "id": str(value),
+                    "symbol": "SPY",
+                    "close": "1.123456789",
+                    "ts": "2016-01-04T05:00:00+00:00",
+                }
+            ],
+        )
 
     def test_bad_input_is_an_error(self) -> None:
         client = fake_client()
@@ -115,15 +134,20 @@ class TestInsert(unittest.TestCase):
             DB.insert(client, "t", [{"name": "a b", "data_type": "string"}], [("x",)])
         with self.assertRaisesRegex(RuntimeError, "bad identifier"):
             DB.insert(client, "t; drop", COLUMNS, [self.row()])
-        client.insert_rows.assert_not_called()
+        self.assertEqual(client.mock_calls, [])
 
-    def test_rejected_rows_are_an_error(self) -> None:
-        client = fake_client(insert_result=[{"index": 0, "errors": ["bad"]}])
-        with self.assertRaises(RuntimeError):
+    def test_failed_load_inserts_nothing_and_cleans_up(self) -> None:
+        client = fake_client()
+        client.load_table_from_json.return_value.result.side_effect = RuntimeError(
+            "bad"
+        )
+        with self.assertRaisesRegex(RuntimeError, "bad"):
             DB.insert(client, "t", COLUMNS, [self.row()])
+        client.query.assert_not_called()
+        client.delete_table.assert_called_once()
 
     def test_missing_default_dataset_is_an_error(self) -> None:
-        client = SimpleNamespace(default_query_job_config=None, insert_rows=MagicMock())
+        client = SimpleNamespace(default_query_job_config=None)
         with self.assertRaisesRegex(RuntimeError, "missing default dataset"):
             DB.insert(client, "t", COLUMNS, [self.row()])
 
