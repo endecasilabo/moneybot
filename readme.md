@@ -62,7 +62,7 @@ The `data` service ships one image. Two Cloud Run jobs. Two Cloud Scheduler trig
 | Job | Default cron | What it does |
 | --- | --- | --- |
 | `moneybot-snapshot` | `*/15 9-16 * * 1-5` | Reads the account, positions, and open orders. It does not decide and it does not trade |
-| `moneybot-job-data-hourly` | `35 10-16 * * 1-5` | Stores split-adjusted 1-hour SIP bars for the configured symbol. It does not decide and it does not trade. The first run starts at 2016-01-01. Later runs start after the last stored bar, so a missed run fills the gap |
+| `moneybot-job-data-hourly` | `35 10-16 * * 1-5` | Stores split-adjusted 1-hour SIP bars for the configured symbol. It does not decide and it does not trade. A new symbol starts 90 days back. Later runs start after the last stored bar, so a missed run fills the gap |
 
 The crons are Terraform variables.
 

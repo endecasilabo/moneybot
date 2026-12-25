@@ -1,5 +1,6 @@
 import os
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -111,6 +112,40 @@ class TestApp(unittest.TestCase):
                 "rows": [{"symbol": "SPY", "asset_type": "ETF"}],
             },
         )
+
+    def test_stale_duckdb_is_served_while_the_new_one_downloads(self):
+        gate = threading.Event()
+
+        def download(target):
+            gate.wait(5)
+            Path(target).write_text("new")
+
+        blob = mock.Mock(generation=2)
+        blob.download_to_filename.side_effect = download
+        with tempfile.TemporaryDirectory() as tmp:
+            local = Path(tmp) / "dashboard.duckdb"
+            local.write_text("old")
+            with (
+                mock.patch.dict(os.environ, {"UI_BUCKET": "b", "DUCKDB_PATH": ""}),
+                mock.patch.object(dash, "_UI_DB_LOCAL", local),
+                mock.patch.dict(
+                    dash._ui_db_state, {"checked": float("-inf"), "generation": 1}
+                ),
+                mock.patch.object(dash.storage, "Client") as client,
+            ):
+                client.return_value.bucket.return_value.blob.return_value = blob
+                self.assertEqual(dash._ui_db_path().read_text(), "old")
+                gate.set()
+                with dash._ui_db_lock:  # held until the refresh ends
+                    self.assertEqual(local.read_text(), "new")
+
+    def test_max_rows_is_not_capped_at_the_console_default(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "dashboard.duckdb"
+            duckdb.connect(str(db)).close()
+            with mock.patch.dict(os.environ, {"DUCKDB_PATH": str(db)}):
+                req = dash.SqlRequest(sql="SELECT * FROM range(6000)", max_rows=20000)
+                self.assertEqual(len(dash.run_ui_sql(req)["rows"]), 6000)
 
 
 if __name__ == "__main__":

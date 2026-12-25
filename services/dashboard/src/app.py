@@ -11,20 +11,33 @@ On Cloud Run the client uses the moneybot-dashboard service account. Locally it 
 import os
 import threading
 import time
+from contextlib import asynccontextmanager
 from functools import lru_cache
 from pathlib import Path
 
 import duckdb
 from fastapi import FastAPI, Header, HTTPException, Query
+from fastapi.concurrency import run_in_threadpool
 from fastapi.staticfiles import StaticFiles
 from google.api_core.exceptions import GoogleAPICallError, NotFound
 from google.auth.exceptions import GoogleAuthError
 from google.cloud import bigquery, storage
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 STATIC = Path(__file__).resolve().parent.parent / "static"
 
-app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    # Fetch the DuckDB file before the first visitor. Without it the UI falls back to BigQuery.
+    try:
+        await run_in_threadpool(_ui_db_path)
+    except Exception as e:
+        print(f"duckdb warm-up skipped: {e}")
+    yield
+
+
+app = FastAPI(lifespan=_lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 
 
 def _env(name: str) -> str:
@@ -94,12 +107,14 @@ def schema() -> dict[str, list[str]]:
 
 class SqlRequest(BaseModel):
     sql: str
+    # The SQL console keeps the default. UI panels need every ticker and candle.
+    max_rows: int = Field(default=2500, ge=1, le=20000)
 
 
 # ponytail: process-local TTL cache (max 200 queries, 5m TTL); upgrade to Redis if multi-replica matters.
 _SQL_CACHE_TTL = 300.0
 _SQL_CACHE_MAX = 200
-_sql_cache: dict[str, tuple[float, dict]] = {}
+_sql_cache: dict[tuple[str, int], tuple[float, dict]] = {}
 
 
 @app.post("/api/sql")
@@ -109,28 +124,55 @@ def run_sql(req: SqlRequest) -> dict:
     if not query:
         raise HTTPException(400, "sql is empty")
     now = time.monotonic()
-    hit = _sql_cache.get(query)
+    key = (query, req.max_rows)
+    hit = _sql_cache.get(key)
     if hit and now - hit[0] < _SQL_CACHE_TTL:
         return hit[1]
     job_config = bigquery.QueryJobConfig(maximum_bytes_billed=100 * 1024 * 1024)
     try:
-        result = _bq().query(query, job_config=job_config).result(max_results=2500)
+        result = (
+            _bq().query(query, job_config=job_config).result(max_results=req.max_rows)
+        )
         columns = [field.name for field in result.schema]
         rows = [dict(row.items()) for row in result]
         payload = {"columns": columns, "rows": rows}
         if len(_sql_cache) >= _SQL_CACHE_MAX:
             _sql_cache.pop(next(iter(_sql_cache)))
-        _sql_cache[query] = (now, payload)
+        _sql_cache[key] = (now, payload)
         return payload
     except (GoogleAPICallError, GoogleAuthError) as e:
         raise HTTPException(502, str(e)) from e
 
 
-# ponytail: process-local DuckDB file synced from GCS every 60s when generation changes.
+# Process-local DuckDB file. Every 60s a request triggers a check for a newer GCS generation.
+# The check and the download run in a thread, so requests keep reading the old file meanwhile.
 _UI_DB_LOCAL = Path("/tmp/dashboard.duckdb")
 _UI_DB_TTL = 60.0
 _ui_db_lock = threading.Lock()
 _ui_db_state: dict[str, object] = {"checked": 0.0, "generation": None}
+
+
+def _ui_db_sync(bucket_name: str) -> None:
+    """Download the file when GCS has a newer one. The caller holds _ui_db_lock."""
+    _ui_db_state["checked"] = time.monotonic()
+    blob = storage.Client().bucket(bucket_name).blob("dashboard.duckdb")
+    blob.reload()
+    if blob.generation == _ui_db_state["generation"] and _UI_DB_LOCAL.is_file():
+        return
+    tmp = _UI_DB_LOCAL.with_suffix(".tmp")
+    blob.download_to_filename(str(tmp))
+    os.replace(tmp, _UI_DB_LOCAL)
+    _ui_db_state["generation"] = blob.generation
+
+
+def _ui_db_refresh(bucket_name: str) -> None:
+    """Background sync. A failure keeps the old file, and the next check tries again."""
+    try:
+        _ui_db_sync(bucket_name)
+    except Exception as e:
+        print(f"duckdb refresh failed: {e}")
+    finally:
+        _ui_db_lock.release()
 
 
 def _ui_db_path() -> Path:
@@ -143,26 +185,21 @@ def _ui_db_path() -> Path:
     bucket_name = os.environ.get("UI_BUCKET", "").strip()
     if not bucket_name:
         raise HTTPException(503, "UI_BUCKET is not set")
-    now = time.monotonic()
-    with _ui_db_lock:
-        if _UI_DB_LOCAL.is_file() and now - float(_ui_db_state["checked"]) < _UI_DB_TTL:
-            return _UI_DB_LOCAL
-        try:
-            blob = storage.Client().bucket(bucket_name).blob("dashboard.duckdb")
-            blob.reload()
-        except NotFound as e:
-            raise HTTPException(503, "dashboard.duckdb not built yet") from e
-        except (GoogleAPICallError, GoogleAuthError) as e:
-            if _UI_DB_LOCAL.is_file():
-                _ui_db_state["checked"] = now
-                return _UI_DB_LOCAL
-            raise HTTPException(502, str(e)) from e
-        if blob.generation != _ui_db_state["generation"] or not _UI_DB_LOCAL.is_file():
-            tmp = _UI_DB_LOCAL.with_suffix(".tmp")
-            blob.download_to_filename(str(tmp))
-            os.replace(tmp, _UI_DB_LOCAL)
-            _ui_db_state["generation"] = blob.generation
-        _ui_db_state["checked"] = now
+    if not _UI_DB_LOCAL.is_file():
+        with _ui_db_lock:
+            if not _UI_DB_LOCAL.is_file():
+                try:
+                    _ui_db_sync(bucket_name)
+                except NotFound as e:
+                    raise HTTPException(503, "dashboard.duckdb not built yet") from e
+                except (GoogleAPICallError, GoogleAuthError) as e:
+                    raise HTTPException(502, str(e)) from e
+        return _UI_DB_LOCAL
+    stale = time.monotonic() - float(_ui_db_state["checked"]) >= _UI_DB_TTL
+    if stale and _ui_db_lock.acquire(blocking=False):
+        threading.Thread(
+            target=_ui_db_refresh, args=(bucket_name,), daemon=True
+        ).start()
     return _UI_DB_LOCAL
 
 
@@ -177,7 +214,7 @@ def run_ui_sql(req: SqlRequest) -> dict:
         with duckdb.connect(str(path), read_only=True) as con:
             cur = con.execute(query)
             columns = [desc[0] for desc in (cur.description or [])]
-            raw_rows = cur.fetchmany(2500)
+            raw_rows = cur.fetchmany(req.max_rows)
         rows = [dict(zip(columns, row)) for row in raw_rows]
         return {"columns": columns, "rows": rows}
     except duckdb.Error as e:

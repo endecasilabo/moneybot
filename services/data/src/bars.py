@@ -22,6 +22,10 @@ class Bars:
     timestamp_column: str = "ts"
     _FRAMES = {"1Hour": TimeFrame.Hour, "1Day": TimeFrame.Day}
     _BATCH = 100
+    # Rows held before a write. Each write costs a few seconds, so small batches share one.
+    _FLUSH = 100_000
+    # New symbols get 90 days of hourly bars, the window the dashboard charts. Older hours: run backfill.
+    _FIRST_HOURLY = timedelta(days=90)
 
     @classmethod
     def collect_many(
@@ -52,6 +56,11 @@ class Bars:
             {"feed": feed, "timeframe": timeframe},
             "min" if backfill else "max",
         )
+        first_start = (
+            now - cls._FIRST_HOURLY
+            if timeframe == "1Hour"
+            else datetime(2016, 1, 1, tzinfo=UTC)
+        )
         ranges: list[tuple[str, datetime, datetime]] = []
         for symbol in symbols:
             bound = bounds.get(symbol)
@@ -64,7 +73,7 @@ class Bars:
                 )
             else:
                 start = (
-                    datetime(2016, 1, 1, tzinfo=UTC)
+                    first_start
                     if bound is None
                     else DB.aware(bound) + timedelta(microseconds=1)
                 )
@@ -77,6 +86,7 @@ class Bars:
         ranges.sort(key=lambda item: item[1])
         data = StockHistoricalDataClient(key, secret)
         total = 0
+        rows: list[tuple[Any, ...]] = []
         for i in range(0, len(ranges), cls._BATCH):
             chunk = ranges[i : i + cls._BATCH]
             request = StockBarsRequest(
@@ -89,7 +99,6 @@ class Bars:
                 feed=DataFeed.SIP,
             )
             barset = data.get_stock_bars(request)
-            rows: list[tuple[Any, ...]] = []
             for sym, sym_start, sym_end in chunk:
                 helper = cls(sym, feed, table, timeframe, schema, delay_minutes)
                 helper.columns = columns
@@ -97,9 +106,13 @@ class Bars:
                     ts = DB.aware(bar.timestamp)
                     if sym_start <= ts <= sym_end:
                         rows.append(helper.row(bar))
-            DB.insert(client, table, columns, rows)
-            total += len(rows)
-        return total
+            # Only whole batches are written, so a killed run resumes per symbol without gaps.
+            if len(rows) >= cls._FLUSH:
+                DB.insert(client, table, columns, rows)
+                total += len(rows)
+                rows = []
+        DB.insert(client, table, columns, rows)
+        return total + len(rows)
 
     def __init__(
         self,

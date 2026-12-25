@@ -292,18 +292,21 @@ WHERE timeframe = '${interval}'
 ORDER BY ts ASC`;
 };
 
+// The API maximum. Fits every ticker and the longest candle history.
+const UI_MAX_ROWS = 20000;
+
 const queryUi = async (duckSql: string, bqSql: string): Promise<QueryResult> => {
   const res = await fetch('/api/ui/sql', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ sql: duckSql }),
+    body: JSON.stringify({ sql: duckSql, max_rows: UI_MAX_ROWS }),
   });
   if (res.ok) return res.json() as Promise<QueryResult>;
   if (res.status !== 503) throw new Error(await res.text());
   const fb = await fetch('/api/sql', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ sql: bqSql }),
+    body: JSON.stringify({ sql: bqSql, max_rows: UI_MAX_ROWS }),
   });
   if (!fb.ok) throw new Error(await fb.text());
   return fb.json() as Promise<QueryResult>;

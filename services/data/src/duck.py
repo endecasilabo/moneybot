@@ -3,12 +3,14 @@
 import json
 import os
 import shutil
+import subprocess
+import sys
 from pathlib import Path
 
 import pyarrow.parquet as pq
-from dbt.cli.main import dbtRunner
 from google.cloud import storage
 from google.cloud.bigquery import Client
+from google.cloud.bigquery_storage import BigQueryReadClient
 
 from src.db import DB
 
@@ -31,19 +33,32 @@ class DuckJob:
 
         shutil.rmtree(STAGE, ignore_errors=True)
         STAGE.mkdir(parents=True, exist_ok=True)
+        reader = BigQueryReadClient()
         for path in sql_files:
-            table = DB.query(client, path.read_text()).to_arrow()
-            pq.write_table(table, STAGE / f"{path.stem}.parquet")
+            rows = DB.query(client, path.read_text())
+            out = STAGE / f"{path.stem}.parquet"
+            if not rows.total_rows:
+                pq.write_table(rows.to_arrow(create_bqstorage_client=False), out)
+                continue
+            # Streamed: the candlesticks do not fit in memory at once.
+            writer = None
+            for batch in rows.to_arrow_iterable(bqstorage_client=reader):
+                writer = writer or pq.ParquetWriter(out, batch.schema)
+                writer.write_batch(batch)
+            writer.close()
 
         shutil.rmtree(WORK, ignore_errors=True)
         shutil.copytree(project, WORK)
-        if OUT.exists():
-            OUT.unlink()
+        OUT.unlink(missing_ok=True)
+        Path(f"{OUT}.wal").unlink(missing_ok=True)
 
-        os.environ["DUCKDB_PATH"] = str(OUT)
+        # Its own process: dbtRunner keeps the file open here, and the tables stay in the .wal file.
         project_flags = ["--project-dir", str(WORK), "--profiles-dir", str(WORK)]
-        build = dbtRunner().invoke(
+        build = subprocess.run(
             [
+                sys.executable,
+                "-m",
+                "dbt.cli.main",
                 "build",
                 "--target",
                 "duckdb",
@@ -56,12 +71,14 @@ class DuckJob:
                 "/tmp/dbt/ui_target",
                 "--log-path",
                 "/tmp/dbt/ui_logs",
-            ]
+            ],
+            env={**os.environ, "DUCKDB_PATH": str(OUT)},
+            check=False,
         )
-        if not build.success:
-            raise RuntimeError(
-                f"dbt duckdb build failed: {build.exception or 'a mart model or test failed'}"
-            )
+        if build.returncode != 0:
+            raise RuntimeError("dbt duckdb build failed, see logs")
+        if Path(f"{OUT}.wal").exists():
+            raise RuntimeError("duckdb file is incomplete: a .wal file is left")
 
         storage.Client().bucket(bucket_name).blob(BLOB_NAME).upload_from_filename(
             str(OUT)
